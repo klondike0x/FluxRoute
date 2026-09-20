@@ -68,6 +68,36 @@ public sealed class EmergencyShutdownRunnerTests
         Assert.Single(errors);
     }
 
+    /// <summary>
+    /// Ревью 10: если остановка сервисов не завершается, аварийный путь всё равно освобождает
+    /// экземпляр и завершает процесс (ограниченное ожидание), а не зависает навсегда.
+    /// </summary>
+    [Fact]
+    public void Run_ReleasesInstance_WhenStopHangs()
+    {
+        var released = false;
+        var errors = new List<Exception>();
+        var stopEntered = new ManualResetEventSlim(false);
+        var runner = new EmergencyShutdownRunner(
+            async () =>
+            {
+                stopEntered.Set();
+                await Task.Delay(Timeout.Infinite);
+            },
+            () => released = true,
+            errors.Add)
+        {
+            StopTimeout = TimeSpan.FromMilliseconds(150)
+        };
+
+        runner.Run();
+
+        Assert.True(stopEntered.IsSet);
+        Assert.True(released);
+        Assert.Contains(errors, ex => ex is TimeoutException);
+        Assert.False(runner.IsRunning);
+    }
+
     [Fact]
     public void Run_WaitsForSlowStop_BeforeRelease()
     {

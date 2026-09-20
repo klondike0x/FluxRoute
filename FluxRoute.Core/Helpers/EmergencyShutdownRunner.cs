@@ -39,6 +39,13 @@ public sealed class EmergencyShutdownRunner
     /// Запускает аварийную остановку в foreground-потоке и сразу возвращает управление.
     /// </summary>
     /// <returns>Поток, который держит процесс живым до завершения остановки.</returns>
+    /// <summary>
+    /// Предельное ожидание остановки сервисов: если callback не завершился (зависший драйвер, занятый
+    /// файл), приложение всё равно завершается — иначе «аварийный» путь мог бы не дать процессу выйти
+    /// вообще (ревью 10). Значение согласовано с ожиданием остановки хоста.
+    /// </summary>
+    public TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
     public Thread Start()
     {
         var thread = new Thread(RunCore)
@@ -81,7 +88,8 @@ public sealed class EmergencyShutdownRunner
             }
         });
 
-        stopped.Wait();
+        if (!stopped.Wait(StopTimeout))
+            _onError?.Invoke(new TimeoutException($"Остановка сервисов не завершилась за {StopTimeout.TotalSeconds:0} с — освобождаем экземпляр и завершаем процесс."));
 
         try
         {
