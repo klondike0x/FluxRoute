@@ -1,3 +1,4 @@
+using System.Net.Http;
 using System.Buffers;
 using System.IO;
 using System.Collections.Concurrent;
@@ -25,7 +26,7 @@ internal sealed class TgWsProxyOptions
 }
 
 /// <summary>Embedded local MTProto-to-WebSocket bridge.</summary>
-internal sealed class TgWsProxyServer : IDisposable
+internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
 {
     private static readonly string[] DefaultDataCenterHosts =
     [
@@ -58,13 +59,33 @@ internal sealed class TgWsProxyServer : IDisposable
 
     private readonly object _gate = new();
     private readonly ConcurrentDictionary<int, Task> _sessions = new();
+
+    /// <summary>
+    /// Эпоха работы сервера: увеличивается на каждом запуске. Сессии, начатые в прошлой эпохе,
+    /// не меняют состояние маршрутов и не пишут его на диск после Stop/Start (ревью 3).
+    /// </summary>
+    private long _epoch;
     private CancellationTokenSource? _stopCts;
     private TcpListener? _listener;
     private TgWsProxyOptions? _options;
     private int _sessionId;
-    private readonly TgWsProxyDnsResolver _dnsResolver = new();
+    private readonly TgWsProxyDnsResolver _dnsResolver;
+
+    /// <param name="httpClientFactory">
+    /// Фабрика HTTP-клиентов приложения: резолвер DoH берёт именованный клиент из DI,
+    /// а не создаёт <c>new HttpClient</c> (ревью 2).
+    /// </param>
+    internal TgWsProxyServer(IHttpClientFactory? httpClientFactory = null)
+    {
+        _dnsResolver = new TgWsProxyDnsResolver(
+            httpClientFactory?.CreateClient(Core.Services.HttpClientNames.Doh));
+    }
     private readonly ConcurrentDictionary<string, long> _routeCooldowns = new();
     private readonly ConcurrentDictionary<string, string> _preferredRoutes = new();
+
+    // ═══ v1.7.2 (issue #104): состояние маршрутов переживает перезапуск приложения и ПК ═══
+    private readonly TgProxyRouteStateStore _routeStateStore = new();
+    private int _routeStateSavePending;
 
     private readonly record struct WebSocketCandidate(
         string Target, string Host, string RouteKey, bool ResolveTarget, bool IsFront);
@@ -87,12 +108,14 @@ internal sealed class TgWsProxyServer : IDisposable
             if (IsRunning) return;
             _routeCooldowns.Clear();
             _preferredRoutes.Clear();
+            RestoreRouteState();
             IPAddress address = ResolveListenAddress(options.ListenHost);
             _listener = new TcpListener(address, options.ListenPort);
             _listener.Start();
             _stopCts = new CancellationTokenSource();
             _options = options;
             IsRunning = true;
+            _epoch++;
         }
 
         WriteLog($"▶ TG WS Proxy (C#) слушает {options.ListenHost}:{options.ListenPort}");
@@ -102,10 +125,21 @@ internal sealed class TgWsProxyServer : IDisposable
         _ = AcceptLoopAsync(_listener, _stopCts.Token, sessionPool);
     }
 
-    internal void Stop()
+    /// <summary>
+    /// Останавливает сервер. Активные сессии не меняют состояние маршрутов после остановки:
+    /// эпоха увеличивается, а само ожидание завершения сессий ограничено временем (ревью 3).
+    /// </summary>
+    internal void Stop() => _ = StopAsync();
+
+    /// <summary>
+    /// Останавливает сервер и ограниченно ждёт завершения активных сессий (draining).
+    /// </summary>
+    /// <param name="drainTimeout">Предельное время ожидания завершения сессий.</param>
+    internal async Task StopAsync(TimeSpan? drainTimeout = null, bool disposeAfterStop = false)
     {
         CancellationTokenSource? cts;
         TcpListener? listener;
+        Task[] activeSessions;
         lock (_gate)
         {
             if (!IsRunning) return;
@@ -115,10 +149,42 @@ internal sealed class TgWsProxyServer : IDisposable
             _stopCts = null;
             _listener = null;
             _options = null;
+            _epoch++;
+            activeSessions = _sessions.Values.ToArray();
         }
 
         try { cts?.Cancel(); } catch { }
         try { listener?.Stop(); } catch { }
+
+        // Сохраняем состояние маршрутов на выходе: следующее подключение Telegram начнётся
+        // с уже проверенного маршрута (issue #104).
+        try { PersistRouteState(); } catch { }
+
+        if (activeSessions.Length > 0)
+        {
+            var timeout = drainTimeout ?? TimeSpan.FromSeconds(3);
+            try
+            {
+                await Task.WhenAll(activeSessions).WaitAsync(timeout).ConfigureAwait(false);
+                WriteLog($"⏹ Активные сессии TG Proxy завершены ({activeSessions.Length}).");
+            }
+            catch (TimeoutException)
+            {
+                WriteLog($"⚠️ Часть сессий TG Proxy не завершилась за {timeout.TotalSeconds:0} с — они больше не влияют на маршруты.");
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                WriteLog($"⚠️ Ошибка ожидания сессий TG Proxy: {ex.Message}");
+            }
+        }
+
+        _sessions.Clear();
+
+        if (disposeAfterStop)
+        {
+            try { _dnsResolver.Dispose(); } catch { }
+        }
+
         WriteLog("⏹ TG WS Proxy остановлен");
     }
 
@@ -131,6 +197,7 @@ internal sealed class TgWsProxyServer : IDisposable
                 TcpClient client = await listener.AcceptTcpClientAsync(ct);
                 client.NoDelay = true;
                 var listenerOptions = _options;
+                var sessionEpoch = Volatile.Read(ref _epoch);
                 client.ReceiveBufferSize = listenerOptions?.BufferSize ?? 256 * 1024;
                 client.SendBufferSize = listenerOptions?.BufferSize ?? 256 * 1024;
                 try
@@ -145,7 +212,7 @@ internal sealed class TgWsProxyServer : IDisposable
                 }
 
                 int id = Interlocked.Increment(ref _sessionId);
-                var task = HandleClientAsync(id, client, ct);
+                var task = HandleClientAsync(id, client, ct, sessionEpoch);
                 _sessions[id] = task;
                 _ = task.ContinueWith(_ =>
                 {
@@ -164,7 +231,7 @@ internal sealed class TgWsProxyServer : IDisposable
         }
     }
 
-    private async Task HandleClientAsync(int id, TcpClient client, CancellationToken serverToken)
+    private async Task HandleClientAsync(int id, TcpClient client, CancellationToken serverToken, long epoch)
     {
         using (client)
         using (NetworkStream local = client.GetStream())
@@ -193,7 +260,7 @@ internal sealed class TgWsProxyServer : IDisposable
                         : candidate.Target;
                     if (string.IsNullOrWhiteSpace(candidateTarget))
                     {
-                        MarkRouteFailure(info.DataCenter, info.IsMedia, candidate.RouteKey, candidate.IsFront);
+                        MarkRouteFailure(info.DataCenter, info.IsMedia, candidate.RouteKey, candidate.IsFront, epoch);
                         if (options.Verbose)
                             WriteLog($"#{id}: DNS не разрешил {candidate.Host}");
                         continue;
@@ -211,7 +278,7 @@ internal sealed class TgWsProxyServer : IDisposable
                         bridgeStarted = true;
                         await BridgeWebSocketAsync(local, ws, crypto, relayHandshake,
                             info.TransportWord, options, serverToken);
-                        MarkRouteSuccess(info.DataCenter, info.IsMedia, candidate.RouteKey);
+                        MarkRouteSuccess(info.DataCenter, info.IsMedia, candidate.RouteKey, epoch);
                         return;
                     }
                     catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
@@ -220,7 +287,7 @@ internal sealed class TgWsProxyServer : IDisposable
                     }
                     catch (Exception ex)
                     {
-                        MarkRouteFailure(info.DataCenter, info.IsMedia, candidate.RouteKey, candidate.IsFront);
+                        MarkRouteFailure(info.DataCenter, info.IsMedia, candidate.RouteKey, candidate.IsFront, epoch);
                         if (options.Verbose || ex is UpstreamDidNotRelayException)
                             WriteLog($"#{id}: WS {candidate.Host} недоступен — {ex.Message}");
 
@@ -521,18 +588,95 @@ internal sealed class TgWsProxyServer : IDisposable
         return false;
     }
 
-    private void MarkRouteFailure(int dataCenter, bool isMedia, string routeKey, bool isFront)
+    private void MarkRouteFailure(int dataCenter, bool isMedia, string routeKey, bool isFront, long epoch)
     {
+        if (epoch != Volatile.Read(ref _epoch))
+            return;
+
         string key = BuildRouteStateKey(dataCenter, isMedia, routeKey);
         _routeCooldowns[key] = Environment.TickCount64
             + (isFront ? 30_000 : 60_000);
+        ScheduleRouteStateSave();
     }
 
-    private void MarkRouteSuccess(int dataCenter, bool isMedia, string routeKey)
+    private void MarkRouteSuccess(int dataCenter, bool isMedia, string routeKey, long epoch)
     {
+        if (epoch != Volatile.Read(ref _epoch))
+            return;
+
         string key = BuildRouteStateKey(dataCenter, isMedia, routeKey);
         _routeCooldowns.TryRemove(key, out _);
         _preferredRoutes[GetRoutePreferenceKey(dataCenter, isMedia)] = routeKey;
+        ScheduleRouteStateSave();
+    }
+
+    /// <summary>
+    /// Восстанавливает сохранённые маршруты: последний удачный становится первым кандидатом,
+    /// а неудачные с прошлого запуска остаются в паузе (issue #104).
+    /// </summary>
+    private void RestoreRouteState()
+    {
+        var state = _routeStateStore.Load();
+        long nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+
+        foreach (var (key, routeKey) in state.PreferredRoutes)
+        {
+            if (!string.IsNullOrWhiteSpace(routeKey))
+                _preferredRoutes[key] = routeKey;
+        }
+
+        foreach (var (key, untilUtcTicks) in state.CooldownUntilUtcTicks)
+        {
+            long remainingMs = (untilUtcTicks - nowTicks) / TimeSpan.TicksPerMillisecond;
+            if (remainingMs > 0)
+                _routeCooldowns[key] = Environment.TickCount64 + remainingMs;
+        }
+
+        if (_preferredRoutes.Count > 0 || _routeCooldowns.Count > 0)
+            WriteLog($"↻ Состояние маршрутов восстановлено: предпочтений {_preferredRoutes.Count}, на паузе {_routeCooldowns.Count}.");
+    }
+
+    /// <summary>
+    /// Отложенная запись состояния маршрутов: успешные переключения и паузы идут пачками,
+    /// а файл маленький, поэтому пишем не чаще раза в секунду.
+    /// </summary>
+    private void ScheduleRouteStateSave()
+    {
+        if (Interlocked.Exchange(ref _routeStateSavePending, 1) == 1)
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(1000).ConfigureAwait(false);
+                PersistRouteState();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                WriteLog($"⚠ Не удалось сохранить состояние маршрутов TG Proxy: {ex.Message}");
+            }
+            finally
+            {
+                Volatile.Write(ref _routeStateSavePending, 0);
+            }
+        });
+    }
+
+    private void PersistRouteState()
+    {
+        var cooldowns = new Dictionary<string, long>(StringComparer.Ordinal);
+        long nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+        foreach (var (key, expiresAtTick) in _routeCooldowns)
+        {
+            long remainingMs = expiresAtTick - Environment.TickCount64;
+            if (remainingMs > 0)
+                cooldowns[key] = nowTicks + remainingMs * TimeSpan.TicksPerMillisecond;
+        }
+
+        _routeStateStore.Save(new TgProxyRouteState(
+            new Dictionary<string, string>(_preferredRoutes, StringComparer.Ordinal),
+            cooldowns));
     }
 
     private static string ResolveDataCenterTarget(int dataCenter, bool isTest, TgWsProxyOptions options)
@@ -576,5 +720,12 @@ internal sealed class TgWsProxyServer : IDisposable
         try { Log?.Invoke(text); } catch { }
     }
 
-    public void Dispose() { Stop(); _dnsResolver.Dispose(); }
+    /// <summary>
+    /// Освобождает ресурсы. DNS-резолвер освобождается только ПОСЛЕ завершения активных сессий
+    /// (ревью 4): раньше он уничтожался сразу, пока сессии ещё работали.
+    /// </summary>
+    public void Dispose() => _ = StopAsync(disposeAfterStop: true);
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync() => await StopAsync(disposeAfterStop: true).ConfigureAwait(false);
 }
