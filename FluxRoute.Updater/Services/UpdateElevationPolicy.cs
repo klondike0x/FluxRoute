@@ -24,13 +24,13 @@ namespace FluxRoute.Updater.Services;
 public static class UpdateElevationPolicy
 {
     /// <summary>Процессы, которые BAT обязан погасить перед заменой файлов (совпадает с taskkill в BAT).</summary>
-    public static readonly string[] EngineProcessNames = ["winws", "winws2", "WinDivert"];
+    /// <summary>Имена процессов движка (WinDivert — драйвер, а не процесс, поэтому его здесь нет).</summary>
+    public static readonly string[] EngineProcessNames = ["winws", "winws2"];
 
     /// <summary>
-    /// Kernel-служба драйвера WinDivert: отдельная сущность SCM. `taskkill` её не снимает,
-    /// без прав не проходит `net stop WinDivert`, а `sc query` — единственный способ увидеть,
-    /// что драйвер ещё загружен (<see cref="UpdaterService.StopZapretService"/> останавливает её
-    /// независимо от winws).
+    /// Kernel-служба драйвера WinDivert: отдельная сущность SCM и общий ресурс для всех программ
+    /// обхода DPI. Обновление её не останавливает (ревью 4), а состояние читается через `sc query`:
+    /// так видно, что драйвер загружен и его файл придётся заменить отложенно.
     /// </summary>
     public const string DriverServiceName = "WinDivert";
 
@@ -47,7 +47,7 @@ public static class UpdateElevationPolicy
     /// <summary>
     /// Готовит запуск портативного BAT: решение о правах → параметры запуска. Зонды передаются
     /// снаружи, чтобы тест проверял именно связку «защита осталась → Verb = runas»
-    /// (<see cref="StopEnginesBestEffort"/> вызывается отдельно и в тестах не нужен).
+    /// (очистка чужих процессов удалена в ревью 4: завершаются только свои процессы движка).
     /// </summary>
     public static ProcessStartInfo PreparePortableLaunch(
         string batPath,

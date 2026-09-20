@@ -78,10 +78,51 @@ public sealed class SingleInstanceCoordinator : IDisposable
     /// (перезапуск с правами); при повторном захвате после снятого диалога ждать не нужно.
     /// </param>
     /// <returns>true — этот процесс первый и может продолжать запуск.</returns>
+    /// <summary>
+    /// Синхронный захват. Ожидание идёт с короткими паузами, поэтому вызывать его следует вне
+    /// UI-потока (в приложении используется <see cref="TryAcquireAsync"/>).
+    /// </summary>
     public bool TryAcquire(int? timeoutMs = null)
     {
         ThrowIfDisposed();
 
+        var deadline = Environment.TickCount64 + (timeoutMs ?? _acquireTimeoutMs);
+        while (true)
+        {
+            if (TryAcquireOnce())
+                return true;
+
+            if (Environment.TickCount64 >= deadline)
+                return false;
+
+            Thread.Sleep(RetryDelayMs);
+        }
+    }
+
+    /// <summary>
+    /// Асинхронный захват: ожидание предыдущего процесса (например, перезапуск с правами или после
+    /// обновления) не блокирует UI-поток (ревью 5, золотое правило «не блокируй UI thread»).
+    /// </summary>
+    public async Task<bool> TryAcquireAsync(int? timeoutMs = null, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+
+        var deadline = Environment.TickCount64 + (timeoutMs ?? _acquireTimeoutMs);
+        while (true)
+        {
+            if (TryAcquireOnce())
+                return true;
+
+            if (Environment.TickCount64 >= deadline)
+                return false;
+
+            await Task.Delay(RetryDelayMs, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Одна попытка занять блокировку.</summary>
+    private bool TryAcquireOnce()
+    {
         lock (_sync)
         {
             if (_lockStream is not null)
@@ -91,46 +132,37 @@ public sealed class SingleInstanceCoordinator : IDisposable
             if (!string.IsNullOrWhiteSpace(directory))
                 Directory.CreateDirectory(directory);
 
-            var deadline = Environment.TickCount64 + (timeoutMs ?? _acquireTimeoutMs);
-            do
+            try
             {
+                // FileShare.None: второй процесс не откроет файл, пока первый его держит.
+                var stream = new FileStream(
+                    _lockFilePath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None);
+
                 try
                 {
-                    // FileShare.None: второй процесс не откроет файл, пока первый его держит.
-                    var stream = new FileStream(
-                        _lockFilePath,
-                        FileMode.OpenOrCreate,
-                        FileAccess.ReadWrite,
-                        FileShare.None);
-
-                    try
-                    {
-                        var pid = Encoding.UTF8.GetBytes(Environment.ProcessId.ToString());
-                        stream.SetLength(0);
-                        stream.Write(pid, 0, pid.Length);
-                        stream.Flush();
-                    }
-                    catch (IOException)
-                    {
-                        // Информация о владельце — только для диагностики.
-                    }
-
-                    _lockStream = stream;
-                    break;
+                    var pid = Encoding.UTF8.GetBytes(Environment.ProcessId.ToString());
+                    stream.SetLength(0);
+                    stream.Write(pid, 0, pid.Length);
+                    stream.Flush();
                 }
                 catch (IOException)
                 {
-                    Thread.Sleep(RetryDelayMs);
+                    // Информация о владельце — только для диагностики.
                 }
-                catch (UnauthorizedAccessException)
-                {
-                    Thread.Sleep(RetryDelayMs);
-                }
-            }
-            while (Environment.TickCount64 < deadline);
 
-            if (_lockStream is null)
+                _lockStream = stream;
+            }
+            catch (IOException)
+            {
                 return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return false;
+            }
         }
 
         StartActivationListener();

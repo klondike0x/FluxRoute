@@ -452,72 +452,8 @@ public sealed partial class UpdaterService : IUpdaterService
             onProgress("ℹ️ Своих запущенных процессов движка не найдено.");
     }
 
-    /// <summary>
-    /// Останавливает службу и ждёт состояния STOPPED. Запрос состояния нужен
-    /// потому, что sc stop возвращается раньше фактической выгрузки драйвера.
-    /// </summary>
-    private static void StopWindowsService(string serviceName, string progressMessage, Action<string> onProgress)
-    {
-        try
-        {
-            using var query = new System.Diagnostics.Process
-            {
-                StartInfo = new System.Diagnostics.ProcessStartInfo("sc.exe", $"query \"{serviceName}\"")
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true
-                }
-            };
-            query.Start();
-            var output = query.StandardOutput.ReadToEnd();
-            query.WaitForExit(3000);
 
-            if (!output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase) &&
-                !output.Contains("STOP_PENDING", StringComparison.OrdinalIgnoreCase))
-                return;
-
-            onProgress(progressMessage);
-            using var stop = new System.Diagnostics.Process
-            {
-                StartInfo = new System.Diagnostics.ProcessStartInfo("sc.exe", $"stop \"{serviceName}\"")
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                }
-            };
-            stop.Start();
-            stop.WaitForExit(10000);
-
-            // У WinDivert выгрузка драйвера может занимать несколько секунд.
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-            while (DateTime.UtcNow < deadline)
-            {
-                using var poll = new System.Diagnostics.Process
-                {
-                    StartInfo = new System.Diagnostics.ProcessStartInfo("sc.exe", $"query \"{serviceName}\"")
-                    {
-                        CreateNoWindow = true,
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true
-                    }
-                };
-                poll.Start();
-                var state = poll.StandardOutput.ReadToEnd();
-                poll.WaitForExit(3000);
-                if (state.Contains("STOPPED", StringComparison.OrdinalIgnoreCase))
-                    break;
-                Thread.Sleep(250);
-            }
-        }
-        catch
-        {
-            // Служба может отсутствовать (например, при первом запуске).
-        }
-    }
-
+    // ═══ Ревью 4: остановка служб (zapret, WinDivert) из обновления убрана полностью. ═══
     /// <summary>Ищет папку с BAT файлами внутри распакованного архива (до 2 уровней)</summary>
     private static string? FindEngineRoot(string extractRoot)
     {
@@ -587,6 +523,20 @@ public sealed partial class UpdaterService : IUpdaterService
     /// <summary>Итог применения staging: файлы с ошибкой и файлы, замену которых отложили.</summary>
     internal sealed record StagingApplyResult(List<string> Failed, List<string> Deferred);
 
+    /// <summary>Удаляет временный файл, не роняя обновление при ошибке (ревью 5).</summary>
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Временный файл удалит следующее обновление.
+        }
+    }
+
     private static StagingApplyResult ApplyStaging(string stagingDir, string engineDir, Action<string> onProgress)
     {
         var failedFiles = new List<string>();
@@ -612,10 +562,13 @@ public sealed partial class UpdaterService : IUpdaterService
                 File.Copy(file, tmp, overwrite: true);
                 File.Move(tmp, destFile, overwrite: true);
             }
-            catch (IOException)
+            catch (Exception writeError) when (writeError is IOException or UnauthorizedAccessException)
             {
                 // ═══ Ревью 4: занятый файл откладываем — его заменит приложение при следующем
                 // запуске (PendingFileUpdates), без остановки чужого драйвера и чужих процессов. ═══
+                // Промежуточный *.upd после неудачной замены не оставляем (ревью 5).
+                TryDeleteFile(destFile + ".upd");
+
                 try
                 {
                     PendingFileUpdates.DeferFile(engineDir, file, relativePath);

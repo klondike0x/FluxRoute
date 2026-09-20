@@ -140,9 +140,23 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         CancellationTokenSource? cts;
         TcpListener? listener;
         Task[] activeSessions;
+        var disposedImmediately = false;
         lock (_gate)
         {
-            if (!IsRunning) return;
+            if (!IsRunning)
+            {
+                // Ревью 5: даже для уже остановленного сервера освобождаем резолвер — иначе
+                // Dispose()/DisposeAsync() после Stop() оставлял бы ресурсы занятыми.
+                activeSessions = [];
+                disposedImmediately = disposeAfterStop;
+                if (disposeAfterStop)
+                {
+                    try { _dnsResolver.Dispose(); } catch { }
+                }
+
+                return;
+            }
+
             IsRunning = false;
             cts = _stopCts;
             listener = _listener;
@@ -180,7 +194,7 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
 
         _sessions.Clear();
 
-        if (disposeAfterStop)
+        if (disposeAfterStop && !disposedImmediately)
         {
             try { _dnsResolver.Dispose(); } catch { }
         }

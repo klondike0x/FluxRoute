@@ -61,7 +61,10 @@ public partial class App : Application
         // поднимали два процесса: два значка в трее, два запроса прав, а выход из одного
         // выполняет глобальный taskkill winws.exe и гасит защиту второго.
         _singleInstance = new SingleInstanceCoordinator();
-        if (!_singleInstance.TryAcquire())
+
+        // ═══ Ревью 5: ожидание предыдущего процесса (перезапуск с правами/после обновления)
+        // асинхронное — UI-поток не блокируется на время ожидания блокировки. ═══
+        if (!await _singleInstance.TryAcquireAsync().ConfigureAwait(true))
         {
             Log.Warning("FluxRoute уже запущен — второй экземпляр завершается и показывает окно первого.");
             _singleInstance.RequestActivation();
