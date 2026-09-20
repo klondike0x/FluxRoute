@@ -85,6 +85,13 @@ public sealed class AppSettings
     public bool RememberAdminChoice { get; set; } = false;
     public bool AdminChoiceContinueWithout { get; set; } = true;
 
+    // ═══ Ревью 3: режим доверия к обновлениям движка ═══
+    /// <summary>
+    /// Разрешать установку версий движка вне доверенного списка (хеш первой загрузки становится
+    /// эталоном — TOFU). По умолчанию false: неизвестная версия отклоняется.
+    /// </summary>
+    public bool EngineUpdatesAllowUnlistedVersions { get; set; } = false;
+
     // Системные
     public bool AutoStartEnabled { get; set; } = false;
     public bool MinimizeToTray { get; set; } = false;
