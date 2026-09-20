@@ -88,8 +88,15 @@ public sealed class EmergencyShutdownRunner
             }
         });
 
-        if (!stopped.Wait(StopTimeout))
-            _onError?.Invoke(new TimeoutException($"Остановка сервисов не завершилась за {StopTimeout.TotalSeconds:0} с — освобождаем экземпляр и завершаем процесс."));
+        // ═══ Ревью 11: НЕ освобождаем единственный экземпляр, пока остановка не завершена — иначе новая
+        // копия могла бы стартовать при ещё работающих сервисах. Поток foreground, поэтому процесс
+        // завершится только после остановки; о задержке сообщаем в журнал каждые StopTimeout. ═══
+        while (!stopped.Wait(StopTimeout))
+        {
+            _onError?.Invoke(new TimeoutException(
+                $"Остановка сервисов длится дольше {StopTimeout.TotalSeconds:0} с — ждём её завершения, "
+                + "единственный экземпляр не освобождается."));
+        }
 
         try
         {

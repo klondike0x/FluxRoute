@@ -371,6 +371,92 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Ревью 11: проверка на ЖИВОМ процессе движка. Профиль запускает реальный процесс из каталога
+    /// движка (копия системной утилиты под именем <c>winws.exe</c>), и после последовательности
+    /// завершения процесс обязан быть остановлен — до того как освобождён единственный экземпляр.
+    /// </summary>
+    [Fact]
+    public async Task Shutdown_StopsLivingEngineProcess_BeforeSequenceCompletes()
+    {
+        var vm = CreateViewModel();
+        try
+        {
+            var engineDir = Path.Combine(_root, "engine");
+            CreateLivingEngineProfile(vm, engineDir);
+
+            Assert.True(await vm.StartProtectionAutomaticallyForTests());
+
+            var engineProcess = WaitForLivingEngineProcess(engineDir);
+            Assert.False(engineProcess.HasExited, "движок должен работать до завершения приложения");
+
+            await vm.RequestApplicationShutdownAsync();
+            await vm.EnsureShutdownStartedAsync().WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.True(engineProcess.HasExited, "движок обязан быть остановлен внутри последовательности завершения");
+            Assert.False(vm.IsRunning);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    /// <summary>
+    /// Создаёт профиль, запускающий ЖИВОЙ процесс движка: копия системной утилиты под именем
+    /// <c>winws.exe</c> внутри каталога движка. Так проверяется реальная остановка, а не только факт
+    /// запуска BAT (ревью 11).
+    /// </summary>
+    private static void CreateLivingEngineProfile(MainViewModel vm, string engineDir)
+    {
+        var binDir = Path.Combine(engineDir, "bin");
+        Directory.CreateDirectory(binDir);
+
+        File.Copy(
+            Path.Combine(Environment.SystemDirectory, "ping.exe"),
+            Path.Combine(binDir, "winws.exe"),
+            overwrite: true);
+
+        var profile = Path.Combine(engineDir, "living-profile.bat");
+        File.WriteAllText(
+            profile,
+            "@echo off\r\nstart \"\" /b \"%~dp0bin\\winws.exe\" -n 120 127.0.0.1\r\nexit /b 0\r\n");
+
+        vm.LoadProfiles();
+        vm.SelectedProfile = vm.Profiles.FirstOrDefault(p =>
+            string.Equals(p.FileName, "living-profile.bat", StringComparison.OrdinalIgnoreCase));
+        Assert.NotNull(vm.SelectedProfile);
+    }
+
+    /// <summary>Ждёт появления живого процесса движка в каталоге движка (до 10 секунд).</summary>
+    private static Process WaitForLivingEngineProcess(string engineDir)
+    {
+        var normalizedEngine = Path.GetFullPath(engineDir);
+
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            foreach (var candidate in Process.GetProcessesByName("winws"))
+            {
+                try
+                {
+                    var path = Path.GetFullPath(candidate.MainModule?.FileName ?? string.Empty);
+                    if (path.StartsWith(normalizedEngine, StringComparison.OrdinalIgnoreCase))
+                        return candidate;
+                }
+                catch
+                {
+                    // Процесс завершился или недоступен — ищем дальше.
+                }
+
+                candidate.Dispose();
+            }
+
+            Thread.Sleep(100);
+        }
+
+        throw new InvalidOperationException("Процесс движка не появился за 10 секунд.");
+    }
+
     /// <summary>Создаёт реальный профиль в каталоге движка и выбирает его.</summary>
     private void SelectRealProfile(MainViewModel vm)
     {

@@ -335,6 +335,69 @@ public sealed class ProtectionLifecycleRaceTests
 }
 
 /// <summary>
+/// Ревью 11: последовательность завершения реального приложения (шаги списком) — тесты проверяют тот
+/// же порядок, что работает в <c>MainViewModel.ShutdownApplicationAsync</c>, включая то, что
+/// единственный экземпляр освобождается ПОСЛЕДНИМ, а ошибка шага не мешает освобождению.
+/// </summary>
+public sealed class ShutdownStepOrderTests
+{
+    [Fact]
+    public async Task Run_ExecutesStepsInOrder_AndReleasesInstanceLast()
+    {
+        var events = new List<string>();
+        var coordinator = new ApplicationShutdownCoordinator(
+            [
+                ("остановка поиска winws.exe", () => { events.Add("tracking:stop"); return Task.CompletedTask; }),
+                ("остановка защиты", () => { events.Add("protection:stop"); return Task.CompletedTask; }),
+                ("draining TG-прокси", () => { events.Add("tgproxy:drain"); return Task.CompletedTask; }),
+                ("остановка хоста", () => { events.Add("host:stop"); return Task.CompletedTask; }),
+                ("ожидание завершения процессов", () => { events.Add("processes:await"); return Task.CompletedTask; })
+            ],
+            () => events.Add("instance:release"));
+
+        await coordinator.RunAsync();
+
+        Assert.Equal(
+            ["tracking:stop", "protection:stop", "tgproxy:drain", "host:stop", "processes:await", "instance:release"],
+            events);
+    }
+
+    [Fact]
+    public async Task Run_ReleasesInstance_EvenWhenStepFails()
+    {
+        var events = new List<string>();
+        var errors = new List<Exception>();
+        var coordinator = new ApplicationShutdownCoordinator(
+            [
+                ("остановка защиты", () => throw new InvalidOperationException("движок занят")),
+                ("остановка хоста", () => { events.Add("host:stop"); return Task.CompletedTask; })
+            ],
+            () => events.Add("instance:release"),
+            errors.Add);
+
+        await coordinator.RunAsync();
+
+        Assert.Equal(["host:stop", "instance:release"], events);
+        Assert.Single(errors);
+    }
+
+    [Fact]
+    public async Task Run_IsIdempotent_SoShutdownCannotRunTwice()
+    {
+        var releases = 0;
+        var coordinator = new ApplicationShutdownCoordinator(
+            [("остановка хоста", () => Task.CompletedTask)],
+            () => releases++);
+
+        await coordinator.RunAsync();
+        await coordinator.RunAsync();
+
+        Assert.Equal(1, releases);
+        Assert.True(coordinator.IsCompleted);
+    }
+}
+
+/// <summary>
 /// Ревью 5: перезапуск с правами выполняется ПОСЛЕ остановки хоста и сервисов, поэтому копия
 /// с правами не может работать параллельно со старым экземпляром.
 /// </summary>

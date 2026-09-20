@@ -63,7 +63,9 @@ public partial class MainViewModel
     /// Свои процессы winws.exe, найденные при отслеживании: нужны, чтобы не «подцепить» чужой движок
     /// и чтобы корректно их освободить (ревью 3).
     /// </summary>
-    private readonly Dictionary<int, Process> _ownedWinwsProcesses = new();
+    // ═══ Ревью 11: словарь заполняется из фонового BAT-трекера, а перечисляется и очищается при
+    // остановке/завершении — обычный Dictionary в этой роли давал исключения и потерю PID. ═══
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, Process> _ownedWinwsProcesses = new();
 
     /// <summary>Предельное время ожидания UI-потока при автоматическом запуске защиты (ревью 3).</summary>
     private static readonly TimeSpan UiStartTimeout = TimeSpan.FromSeconds(5);
@@ -728,7 +730,9 @@ public partial class MainViewModel
         AddZapretLog($"Запуск через BAT: {RunningScriptName}");
         AddToRecentLogs($"▶ Запуск: {RunningScriptName}");
 
-        _ = TrackWinwsAsync(cmdProcess);
+        // ═══ Ревью 11: задача трекера сохраняется — при завершении приложения её отменяют и ждут,
+        // чтобы поиск не продолжил работу (и не сбросил драйвер) после остановки защиты. ═══
+        _batTrackerTask = TrackWinwsAsync(cmdProcess);
 
         RefreshDiagnostics();
         UpdateRuntimeInfo();
@@ -800,7 +804,11 @@ public partial class MainViewModel
             // ═══ v1.7.2 (issue #100): мгновенный выход разбираем сразу — обычно это занятый
             // драйвер WinDivert, и без разбора пользователь видел только «Завершён».
             if (directReport.IsEarlyExit)
-                await HandleImmediateWinwsExitAsync(allowDriverRetry: true).ConfigureAwait(false);
+            {
+                // ═══ Ревью 11: разбор получает токен текущего запуска — после Stop или нового запуска
+                // старый сценарий не должен сбрасывать драйвер и поднимать защиту заново. ═══
+                await HandleImmediateWinwsExitAsync(allowDriverRetry: true, ct: WinwsTrackingToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -1010,21 +1018,108 @@ public partial class MainViewModel
     private const int ProcessExitWaitMs = 3000;
 
     /// <summary>
-    /// Ждёт завершения уже убитого процесса в фоне: ожидание нужно, чтобы файлы движка освободились,
-    /// но блокировать UI-поток оно не должно (ревью 10).
+    /// Возвращает задачу ожидания завершения уже убитого процесса движка.
+    ///
+    /// ═══ Ревью 11: ожидание обязано быть awaitable и действительно дожидаться: пока процесс движка
+    /// завершается, единственный экземпляр освобождать нельзя — иначе новая копия стартует при ещё
+    /// работающем старом движке. Выполняется в фоне, чтобы не блокировать UI-поток (ревью 10). ═══
     /// </summary>
-    private static void WaitForExitInBackground(Process process, int milliseconds) =>
-        _ = Task.Run(() =>
+    private static Task WaitForExitAsync(Process process, int milliseconds) =>
+        Task.Run(() =>
         {
             try
             {
-                process.WaitForExit(milliseconds);
+                if (!process.WaitForExit(milliseconds))
+                    Debug.WriteLine($"Процесс {process.Id} не завершился за {milliseconds} мс.");
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Debug.WriteLine($"Ожидание завершения процесса {process.Id} не выполнено: {ex.Message}");
             }
         });
+
+    /// <summary>Токен текущего поиска/запуска winws.exe (используется разбором раннего выхода).</summary>
+    private CancellationToken WinwsTrackingToken => _hideWindowsCts?.Token ?? CancellationToken.None;
+
+    /// <summary>Запланированные фоновые ожидания завершения своих процессов (ревью 11).</summary>
+    private readonly System.Collections.Concurrent.ConcurrentBag<Task> _pendingExitWaits = new();
+
+    /// <summary>Задача поиска winws.exe после запуска BAT: хранится, чтобы её можно было отменить и дождаться.</summary>
+    private Task? _batTrackerTask;
+
+    /// <summary>
+    /// Планирует фоновое ожидание завершения процесса по PID: сам процесс открывается ВНУТРИ задачи,
+    /// поэтому объект не используется после <c>Dispose</c> (ревью 11).
+    /// </summary>
+    private void ScheduleExitWait(int pid) =>
+        _pendingExitWaits.Add(Task.Run(() =>
+        {
+            try
+            {
+                using var process = Process.GetProcessById(pid);
+                if (!process.WaitForExit(ProcessExitWaitMs))
+                    Debug.WriteLine($"Процесс {pid} не завершился за {ProcessExitWaitMs} мс.");
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Debug.WriteLine($"Ожидание завершения процесса {pid} не выполнено: {ex.Message}");
+            }
+        }));
+
+    /// <summary>
+    /// Останавливает поиск winws.exe (BAT-трекер) и дожидается его завершения: отменённый трекер не
+    /// должен ни разбирать причину, ни сбрасывать драйвер после завершения приложения (ревью 11).
+    /// </summary>
+    internal async Task StopWinwsTrackingAsync()
+    {
+        try
+        {
+            _hideWindowsCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Трекер уже завершён.
+        }
+
+        var tracker = _batTrackerTask;
+        if (tracker is null)
+            return;
+
+        try
+        {
+            await tracker.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            // Ожидаемое поведение при отмене.
+        }
+        catch (TimeoutException)
+        {
+            Debug.WriteLine("Поиск winws.exe не завершился за 5 секунд — продолжаем завершение приложения.");
+        }
+    }
+
+    /// <summary>
+    /// Дожидается завершения ВСЕХ запланированных ожиданий процессов — вызывается перед освобождением
+    /// единственного экземпляра, чтобы новая копия не стартовала при ещё живом движке (ревью 11).
+    /// </summary>
+    internal async Task AwaitPendingExitWaitsAsync()
+    {
+        var pending = _pendingExitWaits.ToArray();
+        if (pending.Length == 0)
+            return;
+
+        try
+        {
+            await Task.WhenAll(pending)
+                .WaitAsync(TimeSpan.FromMilliseconds(ProcessExitWaitMs + 1000))
+                .ConfigureAwait(true);
+        }
+        catch (TimeoutException)
+        {
+            Debug.WriteLine("Не все ожидания завершения процессов истекли вовремя.");
+        }
+    }
 
     /// <summary>Число попыток поиска winws.exe после старта BAT (по умолчанию 100 = ~10 секунд).</summary>
     internal int WinwsSearchAttempts { get; set; } = 100;
@@ -1145,7 +1240,9 @@ public partial class MainViewModel
             // ═══ v1.7.2 (ревью #100): совместимый запуск через BAT получает ту же диагностику
             // раннего выхода, что и прямой: состояние драйвера WinDivert и понятное объяснение.
             if (batReport.IsEarlyExit)
-                await HandleImmediateWinwsExitAsync(allowDriverRetry: false).ConfigureAwait(false);
+            {
+                await HandleImmediateWinwsExitAsync(allowDriverRetry: false, ct: WinwsTrackingToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -1213,10 +1310,11 @@ public partial class MainViewModel
             {
                 using var p = Process.GetProcessById((int)pid);
                 p.Kill(entireProcessTree: true);
-                // ═══ Ревью 10: ожидание освобождения файлов движка выполнялось синхронно и могло
-                // подвесить UI-поток. Теперь ожидание идёт в фоне (Task.Run), а вызывающий код при
-                // необходимости дожидается его асинхронно. ═══
-                WaitForExitInBackground(p, ProcessExitWaitMs);
+
+                // ═══ Ревью 10–11: ожидание освобождения файлов движка не блокирует UI-поток и не
+                // использует объект после Dispose — задача запоминается и ожидается при завершении
+                // приложения до освобождения единственного экземпляра. ═══
+                ScheduleExitWait((int)pid);
                 killed++;
             }
             catch
@@ -1253,30 +1351,83 @@ public partial class MainViewModel
 
     /// <summary>
     /// Завершает ТОЛЬКО процессы защиты FluxRoute: отслеживаемые PID и winws.exe, запущенный из
-    /// каталога движка приложения (ревью 3). Глобальный <c>taskkill /IM winws.exe</c> не используется,
+    /// каталога движка приложения (ревью 3). Глобальное завершение чужих <c>winws.exe</c> не используется,
     /// чтобы не убить движок другого приложения.
     /// </summary>
     /// <summary>
-    /// Останавливает свои процессы защиты НЕ блокируя UI-поток (ревью 10): сама остановка выполняется
-    /// в фоне, ожидание завершения процессов — тоже.
+    /// Останавливает свои процессы защиты и ДОЖИДАЕТСЯ их завершения (ревью 10–11).
+    ///
+    /// Убийство и ожидание выполняются в фоне (UI-поток не блокируется), а состояние модели —
+    /// <c>IsRunning</c>, <c>StatusText</c>, ссылки на процессы — меняется только на UI-потоке:
+    /// изменения из фонового потока нарушали бы потокобезопасность WPF (ревью 11).
     /// </summary>
-    internal Task KillOwnedProtectionProcessesAsync() => Task.Run(KillOwnedProtectionProcesses);
-
-    internal void KillOwnedProtectionProcesses()
+    internal async Task KillOwnedProtectionProcessesAsync()
     {
-        var killed = 0;
+        var processes = await Task.Run(CollectOwnedProtectionProcesses).ConfigureAwait(true);
+        var killed = processes.Count;
+        var waits = new List<Task>(processes.Count);
+
+        foreach (var process in processes)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+                waits.Add(WaitForExitAsync(process, ProcessExitWaitMs));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Debug.WriteLine($"Процесс защиты {process.Id} не остановлен: {ex.Message}");
+            }
+        }
+
+        // Ожидание завершения ВСЕХ своих процессов — до освобождения единственного экземпляра.
+        if (waits.Count > 0)
+        {
+            try
+            {
+                await Task.WhenAll(waits)
+                    .WaitAsync(TimeSpan.FromMilliseconds(ProcessExitWaitMs + 1000))
+                    .ConfigureAwait(true);
+            }
+            catch (TimeoutException)
+            {
+                Debug.WriteLine("Не все свои процессы защиты завершились за отведённое время.");
+            }
+        }
+
+        foreach (var process in processes)
+            process.Dispose();
+
+        killed += await Task.Run(() =>
+            OwnedProcessPolicy.KillOwned(EngineBinDir, onProgress: message => AddZapretLog(message))).ConfigureAwait(true);
+
+        // Ожидания, запланированные при обычной остановке защиты, тоже должны завершиться.
+        await AwaitPendingExitWaitsAsync().ConfigureAwait(true);
+
+        // Состояние модели — только на UI-потоке.
+        await RunOnUiThreadAsync(() => ApplyProtectionStoppedState(killed)).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// Собирает процессы защиты FluxRoute: отслеживаемые PID (только свои) и winws.exe из каталога
+    /// движка. Выполняется в фоне и не меняет состояние модели (ревью 11).
+    /// </summary>
+    private List<Process> CollectOwnedProtectionProcesses()
+    {
+        var processes = new List<Process>();
 
         foreach (var pid in new HashSet<uint>(_trackedPids))
         {
             try
             {
-                using var process = Process.GetProcessById((int)pid);
+                var process = Process.GetProcessById((int)pid);
                 if (!IsOwnedProtectionProcess(process))
+                {
+                    process.Dispose();
                     continue;
+                }
 
-                process.Kill(entireProcessTree: true);
-                WaitForExitInBackground(process, ProcessExitWaitMs);
-                killed++;
+                processes.Add(process);
             }
             catch
             {
@@ -1284,32 +1435,49 @@ public partial class MainViewModel
             }
         }
 
-        killed += OwnedProcessPolicy.KillOwned(EngineBinDir, onProgress: message => AddZapretLog(message));
-
         foreach (var candidate in FindOwnedWinwsProcesses())
+            processes.Add(candidate);
+
+        return processes;
+    }
+
+    /// <summary>
+    /// Синхронная остановка своих процессов (тесты и вызовы вне async-контекста): решения принимаются
+    /// по тем же процессам, что и в асинхронном пути, и ожидание завершения действительно выполняется.
+    /// </summary>
+    internal void KillOwnedProtectionProcesses()
+    {
+        var processes = CollectOwnedProtectionProcesses();
+        var killed = processes.Count;
+
+        foreach (var process in processes)
         {
             try
             {
-                candidate.Kill(entireProcessTree: true);
-                WaitForExitInBackground(candidate, ProcessExitWaitMs);
-                killed++;
+                process.Kill(entireProcessTree: true);
             }
             catch
             {
                 // Процесс уже завершился или недоступен.
             }
-            finally
-            {
-                candidate.Dispose();
-            }
         }
 
+        foreach (var process in processes)
+        {
+            try { process.WaitForExit(ProcessExitWaitMs); } catch { }
+            process.Dispose();
+        }
+
+        killed += OwnedProcessPolicy.KillOwned(EngineBinDir, onProgress: message => AddZapretLog(message));
+        ApplyProtectionStoppedState(killed);
+    }
+
+    /// <summary>Приводит состояние модели к «защита остановлена» — вызывается на UI-потоке (ревью 11).</summary>
+    private void ApplyProtectionStoppedState(int killed)
+    {
         if (killed > 0)
             AddZapretLog($"Остановлено своих процессов защиты: {killed}");
 
-        // ═══ Ревью 10: метод вызывается только из последовательности завершения приложения, поэтому
-        // состояние модели всегда приводится к «защита остановлена»: интерфейс и логика завершения не
-        // должны считать защиту работающей, даже если завершать уже было нечего (движок вышел сам). ═══
         _runningProcess = null;
         _trackedPids = [];
         _startedViaBatFallback = false;
@@ -1318,7 +1486,6 @@ public partial class MainViewModel
         StatusText = "Остановлено";
         IsRunning = false;
     }
-
     /// <summary>Освобождает ссылки на отслеживаемые процессы winws.exe.</summary>
     private void ReleaseOwnedWinwsProcesses()
     {

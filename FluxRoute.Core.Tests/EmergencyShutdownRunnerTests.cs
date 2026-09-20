@@ -69,32 +69,38 @@ public sealed class EmergencyShutdownRunnerTests
     }
 
     /// <summary>
-    /// Ревью 10: если остановка сервисов не завершается, аварийный путь всё равно освобождает
-    /// экземпляр и завершает процесс (ограниченное ожидание), а не зависает навсегда.
+    /// Ревью 11: медленная остановка НЕ освобождает единственный экземпляр раньше времени. Новая копия
+    /// не может стартовать, пока защита и сервисы ещё работают; о задержке аварийный путь сообщает.
     /// </summary>
     [Fact]
-    public void Run_ReleasesInstance_WhenStopHangs()
+    public void Run_KeepsInstanceLocked_WhileStopIsStillRunning()
     {
+        var releasedWhileStopping = false;
         var released = false;
+        var stopFinished = false;
         var errors = new List<Exception>();
-        var stopEntered = new ManualResetEventSlim(false);
+        var warnings = new List<string>();
         var runner = new EmergencyShutdownRunner(
             async () =>
             {
-                stopEntered.Set();
-                await Task.Delay(Timeout.Infinite);
+                await Task.Delay(250);
+                stopFinished = true;
             },
-            () => released = true,
-            errors.Add)
+            () =>
+            {
+                releasedWhileStopping = !stopFinished;
+                released = true;
+            },
+            ex => { errors.Add(ex); warnings.Add(ex.Message); })
         {
-            StopTimeout = TimeSpan.FromMilliseconds(150)
+            StopTimeout = TimeSpan.FromMilliseconds(50)
         };
 
         runner.Run();
 
-        Assert.True(stopEntered.IsSet);
         Assert.True(released);
-        Assert.Contains(errors, ex => ex is TimeoutException);
+        Assert.False(releasedWhileStopping, "экземпляр освобождён, пока остановка сервисов ещё выполнялась");
+        Assert.NotEmpty(warnings);   // о задержке сообщено в журнал
         Assert.False(runner.IsRunning);
     }
 

@@ -13,12 +13,34 @@ namespace FluxRoute.Core.Helpers;
 /// </summary>
 public sealed class ApplicationShutdownCoordinator
 {
+    private readonly IReadOnlyList<(string Name, Func<Task> Step)> _steps;
     private readonly Func<Task> _stopBackgroundOperations;
     private readonly Func<Task> _stopHostAsync;
     private readonly Action _releaseSingleInstance;
     private readonly Action<Exception>? _onError;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _completed;
+
+    /// <summary>
+    /// Последовательность завершения произвольной длины (ревью 11): шаги выполняются строго по порядку,
+    /// а освобождение единственного экземпляра — последним. Используется реальным путём завершения
+    /// (<c>MainViewModel.ShutdownApplicationAsync</c>), поэтому тесты проверяют именно ту
+    /// последовательность, что работает в приложении.
+    /// </summary>
+    /// <param name="steps">Шаги в порядке выполнения (остановка защиты, TG-прокси, хоста и т.д.).</param>
+    /// <param name="releaseSingleInstance">Освобождение единственного экземпляра — последний шаг.</param>
+    /// <param name="onError">Необязательный обработчик ошибки шага.</param>
+    public ApplicationShutdownCoordinator(
+        IReadOnlyList<(string Name, Func<Task> Step)> steps,
+        Action releaseSingleInstance,
+        Action<Exception>? onError = null)
+    {
+        _steps = steps ?? throw new ArgumentNullException(nameof(steps));
+        _releaseSingleInstance = releaseSingleInstance ?? throw new ArgumentNullException(nameof(releaseSingleInstance));
+        _onError = onError;
+        _stopBackgroundOperations = static () => Task.CompletedTask;
+        _stopHostAsync = static () => Task.CompletedTask;
+    }
 
     /// <param name="stopBackgroundOperations">Отмена фоновых операций (восстановление DoH и т.п.).</param>
     /// <param name="stopHostAsync">Асинхронная остановка хоста и сервисов.</param>
@@ -34,12 +56,13 @@ public sealed class ApplicationShutdownCoordinator
         _stopHostAsync = stopHostAsync ?? throw new ArgumentNullException(nameof(stopHostAsync));
         _releaseSingleInstance = releaseSingleInstance ?? throw new ArgumentNullException(nameof(releaseSingleInstance));
         _onError = onError;
+        _steps = [];
     }
 
     /// <summary>Выполнено ли завершение (повторные вызовы ничего не делают).</summary>
     public bool IsCompleted => _completed;
 
-    /// <summary>Выполняет последовательность завершения один раз.</summary>
+    /// <summary>Выполняет последовательность завершения один раз; освобождение экземпляра — последним.</summary>
     public async Task RunAsync()
     {
         await _gate.WaitAsync().ConfigureAwait(false);
@@ -50,26 +73,50 @@ public sealed class ApplicationShutdownCoordinator
 
             _completed = true;
 
-            try
+            if (_steps.Count > 0)
             {
-                await _stopBackgroundOperations().ConfigureAwait(false);
+                foreach (var (name, step) in _steps)
+                {
+                    try
+                    {
+                        await step().ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        _onError?.Invoke(new InvalidOperationException($"Шаг завершения «{name}» завершился ошибкой.", ex));
+                    }
+                }
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
+            else
             {
-                _onError?.Invoke(ex);
+                try
+                {
+                    await _stopBackgroundOperations().ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    _onError?.Invoke(ex);
+                }
+
+                try
+                {
+                    await _stopHostAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    _onError?.Invoke(ex);
+                }
             }
 
+            // ═══ Освобождение единственного экземпляра — всегда ПОСЛЕДНИМ шагом (ревью 10–11), и даже
+            // при ошибке выше: иначе следующий запуск не смог бы получить блокировку. ═══
             try
             {
-                await _stopHostAsync().ConfigureAwait(false);
+                _releaseSingleInstance();
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 _onError?.Invoke(ex);
-            }
-            finally
-            {
-                _releaseSingleInstance();
             }
         }
         finally

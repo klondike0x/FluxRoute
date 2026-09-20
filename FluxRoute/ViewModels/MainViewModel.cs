@@ -108,14 +108,20 @@ public partial class MainViewModel : ObservableObject
         // ═══ Ревью 8: ожидание UI-потока ограничено: если диспетчер не обслуживается (приложение
         // уже закрывается или поток занят), завершение продолжается вне UI-потока — но обязательно
         // выполняется целиком, иначе сервисы остались бы неостановленными. ═══
+        var uiOperation = dispatcher.InvokeAsync(ShutdownApplicationAsync);
+
         try
         {
-            await dispatcher.InvokeAsync(ShutdownApplicationAsync).Task.Unwrap()
+            await uiOperation.Task.Unwrap()
                 .WaitAsync(UiThreadTimeout)
                 .ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
+            // ═══ Ревью 11: снимаем операцию с очереди диспетчера — иначе она выполнилась бы позже,
+            // когда UI-поток освободится, и последовательность завершения пошла бы второй раз. ═══
+            try { uiOperation.Abort(); } catch (InvalidOperationException) { }
+
             Debug.WriteLine("Завершение приложения: UI-поток не ответил, продолжаем вне UI-потока.");
             await ShutdownApplicationAsync().ConfigureAwait(false);
         }
@@ -138,7 +144,7 @@ public partial class MainViewModel : ObservableObject
     {
         Interlocked.Increment(ref _shutdownSequenceRuns);
 
-        // 1. Больше не запускаем защиту и отменяем фоновые операции этой модели представления.
+        // 0. Больше не запускаем защиту и отменяем фоновые операции этой модели представления.
         try
         {
             Cleanup();
@@ -148,46 +154,20 @@ public partial class MainViewModel : ObservableObject
             Debug.WriteLine($"Ошибка очистки ресурсов при выходе: {ex.Message}");
         }
 
-        // 2. Останавливаем ТОЛЬКО свои процессы защиты (winws.exe из дерева BAT и каталога движка).
-        try
-        {
-            await KillOwnedProtectionProcessesAsync().ConfigureAwait(true);
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            AddZapretLog($"⚠️ Ошибка остановки процессов защиты при выходе: {ex.Message}");
-        }
+        // ═══ Ревью 11: порядок шагов задаёт ApplicationShutdownCoordinator — тот же компонент, что
+        // покрыт тестами. Освобождение единственного экземпляра выполняет координатор ПОСЛЕДНИМ. ═══
+        var coordinator = new Core.Helpers.ApplicationShutdownCoordinator(
+            [
+                ("остановка поиска winws.exe", StopWinwsTrackingAsync),
+                ("остановка защиты", KillOwnedProtectionProcessesAsync),
+                ("draining TG-прокси", StopTgProxyOnExitAsync),
+                ("остановка хоста", App.PrepareShutdownAsync),
+                ("ожидание завершения процессов движка", AwaitPendingExitWaitsAsync)
+            ],
+            App.ReleaseSingleInstanceForShutdown,
+            ex => Debug.WriteLine($"Шаг завершения приложения: {ex.Message}"));
 
-        // 3. Draining TG-прокси.
-        try
-        {
-            await StopTgProxyOnExitAsync().ConfigureAwait(true);
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            AddTgProxyLog($"⚠ Ошибка остановки TG-прокси при выходе: {ex.Message}");
-        }
-
-        // 4. Хост (внутри StopHostAsync отменяется восстановление DoH и ожидается его завершение).
-        try
-        {
-            await App.PrepareShutdownAsync().ConfigureAwait(true);
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            Logs.Add($"⚠️ Ошибка остановки хоста при выходе: {ex.Message}");
-        }
-
-        // 5. Единственный экземпляр освобождается ПОСЛЕДНИМ: только когда защита, прокси и хост
-        //    остановлены, новая копия приложения может занять место (ревью 10).
-        try
-        {
-            App.ReleaseSingleInstanceForShutdown();
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            Debug.WriteLine($"Ошибка освобождения единственного экземпляра: {ex.Message}");
-        }
+        await coordinator.RunAsync().ConfigureAwait(true);
 
         // ═══ Ревью 8: Shutdown() вправе вызывать только UI-поток приложения. Если последовательность
         // выполнялась вне его (UI-поток не ответил, хедлесс-режим), закрытие планируется на диспетчере
