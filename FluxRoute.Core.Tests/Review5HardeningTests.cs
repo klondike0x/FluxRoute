@@ -116,6 +116,29 @@ public sealed class UpdateManifestWorkspaceTests
     }
 
     [Fact]
+    public void Workspace_KeepsManifestAndSignatureInsideItsOwnDirectory()
+    {
+        // Проверка контракта рабочего каталога: и манифест, и подпись лежат внутри уникального
+        // каталога проверки, поэтому подмена файла в общем %TEMP% невозможна (TOCTOU-поведение
+        // самого AppUpdaterService проверяется в UpdateManifestIntegrityTests).
+        var root = Path.Combine(Path.GetTempPath(), "FluxRouteWorkspaceTests", Guid.NewGuid().ToString("N"));
+        using var workspace = new UpdateManifestWorkspace(root);
+        try
+        {
+            Assert.StartsWith(root, workspace.ManifestPath, StringComparison.OrdinalIgnoreCase);
+            Assert.StartsWith(root, workspace.SignaturePath, StringComparison.OrdinalIgnoreCase);
+            Assert.True(workspace.Contains(workspace.ManifestPath));
+            Assert.False(workspace.Contains(Path.Combine(Path.GetTempPath(), "SHA256SUMS.txt")));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
+
+
+    [Fact]
     public void Workspace_RemovesItsDirectoryOnDispose()
     {
         var root = Path.Combine(Path.GetTempPath(), "FluxRouteWorkspaceTests", Guid.NewGuid().ToString("N"));
@@ -138,42 +161,6 @@ public sealed class UpdateManifestWorkspaceTests
         catch (IOException)
         {
             // Каталог уберёт система.
-        }
-    }
-
-    [Fact]
-    public async Task SignatureIsCheckedAgainstTheSameManifestThatWasHashed()
-    {
-        // ═══ Ревью 5: подпись обязана относиться к тому же файлу, по которому сверялся хеш пакета. ═══
-        var workspace = new UpdateManifestWorkspace(Path.Combine(Path.GetTempPath(), "FluxRouteWorkspaceTests"));
-        try
-        {
-            var manifestContent = "deadbeef  FluxRoute.exe\n";
-            await File.WriteAllTextAsync(workspace.ManifestPath, manifestContent);
-
-            var checkedPaths = new List<string>();
-            var verifier = new Mock<ISignatureVerifier>();
-            verifier.SetupGet(v => v.GpgPath).Returns(@"C:\fake\gpg.exe");
-            verifier.Setup(v => v.IsUsableAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
-            verifier
-                .Setup(v => v.VerifyAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
-                .Returns<string, string, string, CancellationToken>((manifestPath, _, _, _) =>
-                {
-                    checkedPaths.Add(manifestPath);
-                    return Task.FromResult(SignatureVerificationResult.Success());
-                });
-
-            var checkedContent = await File.ReadAllTextAsync(workspace.ManifestPath);
-            Assert.Equal(manifestContent, checkedContent);
-            Assert.Empty(checkedPaths);
-
-            // Сервис вызывает проверку подписи с путём внутри приватного каталога (см. AppUpdaterServiceTests),
-            // здесь фиксируем контракт рабочего каталога: файлы лежат внутри него и не шарятся с %TEMP%.
-            Assert.True(workspace.Contains(workspace.ManifestPath));
-        }
-        finally
-        {
-            workspace.Dispose();
         }
     }
 }
@@ -242,6 +229,7 @@ public sealed class ProtectionLifecycleRaceTests
         // старт, подключение клиента, остановка с draining и освобождение резолвера. ═══
         var port = GetFreePort();
         var server = new TgWsProxyServer();
+        var secret = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
 
         var log = new List<string>();
         server.Log += message =>
@@ -256,7 +244,7 @@ public sealed class ProtectionLifecycleRaceTests
         {
             ListenHost = "127.0.0.1",
             ListenPort = port,
-            Secret = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16),
+            Secret = secret,
             DataCenterTargets = new Dictionary<int, string>(),
             MaxConcurrentSessions = 4,
             BufferSize = 4096
@@ -264,11 +252,13 @@ public sealed class ProtectionLifecycleRaceTests
 
         Assert.True(server.IsRunning);
 
-        // Подключаем клиента, чтобы появилась активная сессия.
+        // ═══ Ревью 6: подключаемся с НАСТОЯЩИМ obfuscated2-рукопожатием, поэтому сервер создаёт
+        // реальную сессию (декодирование + попытка подключения к DC), а не отбрасывает кадр. ═══
         using (var client = new System.Net.Sockets.TcpClient())
         {
             await client.ConnectAsync(System.Net.IPAddress.Loopback, port);
-            await Task.Delay(150);
+            await client.GetStream().WriteAsync(BuildHandshake(secret));
+            await Task.Delay(300);
 
             await server.StopAsync(disposeAfterStop: true).WaitAsync(TimeSpan.FromSeconds(10));
 
@@ -282,6 +272,30 @@ public sealed class ProtectionLifecycleRaceTests
 
         // Повторная остановка уже остановленного сервера не должна бросать исключений.
         await server.StopAsync(disposeAfterStop: true).WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    /// <summary>
+    /// Собирает obfuscated2-рукопожатие Telegram так же, как его разбирает TgWsProxyProtocol
+    /// (тестовый секрет + AES-CTR), чтобы сервер начал настоящую сессию.
+    /// </summary>
+    private static byte[] BuildHandshake(byte[] secret)
+    {
+        var clientMaterial = System.Security.Cryptography.RandomNumberGenerator.GetBytes(48);
+        var plain = System.Security.Cryptography.RandomNumberGenerator.GetBytes(64);
+        clientMaterial.CopyTo(plain, 8);
+        plain[56] = 0xEE;
+        plain[57] = 0xEE;
+        plain[58] = 0xEE;
+        plain[59] = 0xEE;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(plain.AsSpan(60, 2), -2);
+
+        var key = TgWsProxyProtocol.Sha256(clientMaterial.AsSpan(0, 32), secret);
+        var encrypted = new byte[64];
+        using (var cipher = new AesCtr(key, clientMaterial.AsSpan(32, 16)))
+            cipher.Transform(plain, encrypted);
+
+        clientMaterial.CopyTo(encrypted, 8);
+        return encrypted;
     }
 
     private static int GetFreePort()
