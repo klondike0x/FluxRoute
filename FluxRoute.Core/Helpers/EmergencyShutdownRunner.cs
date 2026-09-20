@@ -46,6 +46,18 @@ public sealed class EmergencyShutdownRunner
     /// </summary>
     public TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// Сколько раз повторить ожидание с эскалацией, прежде чем завершить процесс: отказ от вечного
+    /// ожидания при зависшем сервисе или неубиваемом процессе (ревью 12).
+    /// </summary>
+    public int MaxTimeouts { get; init; } = 3;
+
+    /// <summary>
+    /// Принудительная остановка собственных процессов, выполняемая при истёкшем StopTimeout
+    /// (эскалация перед завершением процесса). Не задана — эскалация пропускается.
+    /// </summary>
+    public Action? ForceStop { get; init; }
+
     public Thread Start()
     {
         var thread = new Thread(RunCore)
@@ -88,14 +100,35 @@ public sealed class EmergencyShutdownRunner
             }
         });
 
-        // ═══ Ревью 11: НЕ освобождаем единственный экземпляр, пока остановка не завершена — иначе новая
-        // копия могла бы стартовать при ещё работающих сервисах. Поток foreground, поэтому процесс
-        // завершится только после остановки; о задержке сообщаем в журнал каждые StopTimeout. ═══
+        // ═══ Ревью 11–12: не освобождаем единственный экземпляр, пока остановка не завершена, но и не
+        // ждём вечно. Каждый истёкший StopTimeout запускает эскалацию (принудительная остановка своих
+        // процессов), а после MaxTimeouts попыток путь сообщает о невозможности остановки и завершает
+        // процесс: держать зомби-процесс, который сам не завершается и не даёт запуститься новой копии,
+        // хуже, чем завершиться с явной записью в журнале. ═══
+        var timeouts = 0;
         while (!stopped.Wait(StopTimeout))
         {
+            timeouts++;
             _onError?.Invoke(new TimeoutException(
-                $"Остановка сервисов длится дольше {StopTimeout.TotalSeconds:0} с — ждём её завершения, "
-                + "единственный экземпляр не освобождается."));
+                $"Остановка сервисов длится дольше {StopTimeout.TotalSeconds:0} с "
+                + $"(попытка {timeouts} из {MaxTimeouts}) — запускаем принудительную остановку."));
+
+            try
+            {
+                ForceStop?.Invoke();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _onError?.Invoke(ex);
+            }
+
+            if (timeouts >= MaxTimeouts)
+            {
+                _onError?.Invoke(new TimeoutException(
+                    $"Сервисы не остановились за {MaxTimeouts} попыток — завершаем процесс, "
+                    + "чтобы не блокировать запуск новой копии приложения."));
+                break;
+            }
         }
 
         try

@@ -128,12 +128,14 @@ public partial class App : Application
                 {
                     Log.Information("Admin prompt skipped: restarting as admin (remembered).");
 
-                    // ═══ Ревью 4: единственный экземпляр НЕ освобождается заранее. Копия с правами
-                    // дожидается освобождения (SingleInstanceCoordinator ждёт до 10 секунд),
-                    // а мы отпускаем блокировку только после полной остановки хоста и сервисов. ═══
+                    // ═══ Ревью 11–12: порядок «остановить → освободить блокировку → запустить копию»
+                    // соблюдается и в запомненном сценарии. Раньше копия с правами запускалась ДО
+                    // остановки старого процесса и лишь ждала блокировку (до 10 секунд), что при
+                    // медленной остановке сервисов заканчивалось отказом запуска. ═══
+                    await StopHostAndReleaseAsync().ConfigureAwait(false);
+
                     if (RestartAsAdmin(e.Args))
                     {
-                        await StopHostAsync().ConfigureAwait(false);
                         Shutdown();
                         return;
                     }
@@ -344,16 +346,48 @@ public partial class App : Application
     }
 
     /// <summary>
+    /// Полная остановка перед перезапуском с правами (ревью 11–12): та же последовательность, что и при
+    /// обычном завершении — остановка поиска winws.exe и своих процессов защиты, draining TG-прокси,
+    /// остановка хоста, и только затем освобождение единственного экземпляра.
+    /// </summary>
+    internal async Task StopEverythingForElevationAsync()
+    {
+        var viewModel = MainWindow?.DataContext as MainViewModel;
+        if (viewModel is not null)
+        {
+            // Последовательность завершения освобождает единственный экземпляр последним шагом.
+            await viewModel.EnsureShutdownStartedAsync().ConfigureAwait(false);
+            return;
+        }
+
+        var hook = ShutdownPreparationHook;
+        if (hook is not null)
+        {
+            try
+            {
+                await hook().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Log.Warning(ex, "Остановка фоновых сервисов перед перезапуском с правами завершилась ошибкой.");
+            }
+        }
+
+        await StopHostAndReleaseAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Перезапуск с правами по запросу пользователя из диалога прав: сначала полностью останавливаем
     /// хост и сервисы (и освобождаем единственный экземпляр), затем запускаем копию с правами (ревью 5).
     /// </summary>
     private async Task RelaunchElevatedAfterHostStopAsync(string[] arguments)
     {
-        // ═══ Ревью 6: последовательность вынесена в тестируемый компонент — «остановить хост и
-        // сервисы (освободив единственный экземпляр) → запустить копию с правами → выйти». ═══
+        // ═══ Ревью 6, 11–12: порядок «остановить → освободить блокировку → запустить копию» соблюдает
+        // та же полная последовательность, что и обычное завершение (защита, TG-прокси, хост), поэтому
+        // копия с правами не ждёт блокировку и не стартует при работающем старом движке. ═══
         var coordinator = new Core.Helpers.ElevationRelaunchCoordinator(
             () => RestartAsAdmin(arguments),
-            StopHostAsync,
+            StopEverythingForElevationAsync,
             Shutdown,
             ex => Log.Error(ex, "Не удалось перезапустить приложение с правами администратора."));
 

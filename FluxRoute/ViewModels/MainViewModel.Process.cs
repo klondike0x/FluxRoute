@@ -732,7 +732,7 @@ public partial class MainViewModel
 
         // ═══ Ревью 11: задача трекера сохраняется — при завершении приложения её отменяют и ждут,
         // чтобы поиск не продолжил работу (и не сбросил драйвер) после остановки защиты. ═══
-        _batTrackerTask = TrackWinwsAsync(cmdProcess);
+        _winwsTrackerTask = TrackWinwsAsync(cmdProcess);
 
         RefreshDiagnostics();
         UpdateRuntimeInfo();
@@ -805,9 +805,10 @@ public partial class MainViewModel
             // драйвер WinDivert, и без разбора пользователь видел только «Завершён».
             if (directReport.IsEarlyExit)
             {
-                // ═══ Ревью 11: разбор получает токен текущего запуска — после Stop или нового запуска
-                // старый сценарий не должен сбрасывать драйвер и поднимать защиту заново. ═══
-                await HandleImmediateWinwsExitAsync(allowDriverRetry: true, ct: WinwsTrackingToken).ConfigureAwait(false);
+                // ═══ Ревью 11–12: разбор получает токен КОНКРЕТНОГО запуска (сохранённый трекером), а не
+                // текущий общий CTS: иначе после нового запуска старый сценарий получил бы уже новый,
+                // не отменённый токен и мог сбросить драйвер или поднять защиту повторно. ═══
+                await HandleImmediateWinwsExitAsync(allowDriverRetry: true, ct: _launchDiagnosticToken).ConfigureAwait(false);
             }
         }
     }
@@ -1018,6 +1019,12 @@ public partial class MainViewModel
     private const int ProcessExitWaitMs = 3000;
 
     /// <summary>
+    /// Сколько раз повторять остановку своих процессов, прежде чем завершить приложение с записью в
+    /// журнал: защита от вечного ожидания при неубиваемом процессе (ревью 12).
+    /// </summary>
+    private const int MaxOwnedProcessStopAttempts = 3;
+
+    /// <summary>
     /// Возвращает задачу ожидания завершения уже убитого процесса движка.
     ///
     /// ═══ Ревью 11: ожидание обязано быть awaitable и действительно дожидаться: пока процесс движка
@@ -1038,14 +1045,21 @@ public partial class MainViewModel
             }
         });
 
-    /// <summary>Токен текущего поиска/запуска winws.exe (используется разбором раннего выхода).</summary>
-    private CancellationToken WinwsTrackingToken => _hideWindowsCts?.Token ?? CancellationToken.None;
+    /// <summary>
+    /// Токен КОНКРЕТНОГО запуска: сохраняется трекером этого запуска и передаётся в разбор раннего
+    /// выхода. Новый запуск отменяет предыдущий токен и заменяет поле, поэтому старый сценарий не может
+    /// получить уже «новый» (не отменённый) токен и сбросить драйвер (ревью 12).
+    /// </summary>
+    private CancellationToken _launchDiagnosticToken = CancellationToken.None;
 
     /// <summary>Запланированные фоновые ожидания завершения своих процессов (ревью 11).</summary>
     private readonly System.Collections.Concurrent.ConcurrentBag<Task> _pendingExitWaits = new();
 
-    /// <summary>Задача поиска winws.exe после запуска BAT: хранится, чтобы её можно было отменить и дождаться.</summary>
-    private Task? _batTrackerTask;
+    /// <summary>
+    /// Задача отслеживания winws.exe (и BAT-запуск, и прямой запуск): хранится, чтобы при завершении
+    /// приложения её можно было отменить и дождаться (ревью 11–12).
+    /// </summary>
+    private Task? _winwsTrackerTask;
 
     /// <summary>
     /// Планирует фоновое ожидание завершения процесса по PID: сам процесс открывается ВНУТРИ задачи,
@@ -1081,7 +1095,7 @@ public partial class MainViewModel
             // Трекер уже завершён.
         }
 
-        var tracker = _batTrackerTask;
+        var tracker = _winwsTrackerTask;
         if (tracker is null)
             return;
 
@@ -1101,7 +1115,7 @@ public partial class MainViewModel
 
     /// <summary>
     /// Дожидается завершения ВСЕХ запланированных ожиданий процессов — вызывается перед освобождением
-    /// единственного экземпляра, чтобы новая копия не стартовала при ещё живом движке (ревью 11).
+    /// единственного экземпляра, чтобы новая копия не стартовала при ещё живом движке (ревью 11–12).
     /// </summary>
     internal async Task AwaitPendingExitWaitsAsync()
     {
@@ -1118,6 +1132,67 @@ public partial class MainViewModel
         catch (TimeoutException)
         {
             Debug.WriteLine("Не все ожидания завершения процессов истекли вовремя.");
+        }
+
+        // ═══ Ревью 12: если после ожиданий свои процессы всё ещё живы, добиваем их повторно и
+        // проверяем фактическое отсутствие — иначе блокировка могла бы освободиться при живом движке. ═══
+        await EnsureOwnedProcessesStoppedAsync([]).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// Дожидается завершения процессов и, если что-то осталось, повторяет остановку с проверкой:
+    /// освобождать единственный экземпляр можно только когда своих процессов защиты не осталось.
+    /// Число попыток ограничено, чтобы завершение не превращалось в вечное ожидание (ревью 12).
+    /// </summary>
+    private async Task EnsureOwnedProcessesStoppedAsync(IReadOnlyCollection<Task> waits)
+    {
+        var currentWaits = waits;
+
+        for (var attempt = 0; attempt < MaxOwnedProcessStopAttempts; attempt++)
+        {
+            if (currentWaits.Count == 0)
+                break;
+
+            try
+            {
+                await Task.WhenAll(currentWaits)
+                    .WaitAsync(TimeSpan.FromMilliseconds(ProcessExitWaitMs + 1000))
+                    .ConfigureAwait(true);
+                break;
+            }
+            catch (TimeoutException)
+            {
+                Debug.WriteLine($"Попытка {attempt + 1}: свои процессы защиты ещё не завершились.");
+            }
+
+            var remaining = await Task.Run(CollectOwnedProtectionProcesses).ConfigureAwait(true);
+            if (remaining.Count == 0)
+                return;
+
+            foreach (var process in remaining)
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    Debug.WriteLine($"Процесс защиты {process.Id} не удалось завершить повторно: {ex.Message}");
+                }
+            }
+
+            currentWaits = remaining.Select(process => WaitForExitAsync(process, ProcessExitWaitMs)).ToList();
+            foreach (var process in remaining)
+                process.Dispose();
+        }
+
+        var stillRunning = await Task.Run(() => CollectOwnedProtectionProcesses().Count).ConfigureAwait(true);
+        if (stillRunning > 0)
+        {
+            var message = $"Свои процессы защиты не завершились за {MaxOwnedProcessStopAttempts} попыток "
+                + $"({stillRunning} шт.) — единственный экземпляр освобождается, чтобы завершение не зависло.";
+            Debug.WriteLine(message);
+            AddZapretLog($"⚠️ {message}");
         }
     }
 
@@ -1138,9 +1213,12 @@ public partial class MainViewModel
 
     private async Task TrackWinwsAsync(Process cmdProcess)
     {
+        // ═══ Ревью 12: сначала отменяем токен предыдущего запуска, затем публикуем токен текущего —
+        // разбор раннего выхода получает именно токен СВОЕГО запуска. ═══
         _hideWindowsCts?.Cancel();
         _hideWindowsCts = new CancellationTokenSource();
         var ct = _hideWindowsCts.Token;
+        _launchDiagnosticToken = ct;
         Process? winws = null;
 
         try
@@ -1241,7 +1319,7 @@ public partial class MainViewModel
             // раннего выхода, что и прямой: состояние драйвера WinDivert и понятное объяснение.
             if (batReport.IsEarlyExit)
             {
-                await HandleImmediateWinwsExitAsync(allowDriverRetry: false, ct: WinwsTrackingToken).ConfigureAwait(false);
+                await HandleImmediateWinwsExitAsync(allowDriverRetry: false, ct: _launchDiagnosticToken).ConfigureAwait(false);
             }
         }
     }
@@ -1380,20 +1458,10 @@ public partial class MainViewModel
             }
         }
 
-        // Ожидание завершения ВСЕХ своих процессов — до освобождения единственного экземпляра.
-        if (waits.Count > 0)
-        {
-            try
-            {
-                await Task.WhenAll(waits)
-                    .WaitAsync(TimeSpan.FromMilliseconds(ProcessExitWaitMs + 1000))
-                    .ConfigureAwait(true);
-            }
-            catch (TimeoutException)
-            {
-                Debug.WriteLine("Не все свои процессы защиты завершились за отведённое время.");
-            }
-        }
+        // ═══ Ожидание завершения ВСЕХ своих процессов — до освобождения единственного экземпляра.
+        // Ревью 12: по истечении срока ожидание не «сдаётся» — оставшиеся процессы добиваются повторно
+        // с проверкой, что своих процессов не осталось (число попыток ограничено). ═══
+        await EnsureOwnedProcessesStoppedAsync(waits).ConfigureAwait(true);
 
         foreach (var process in processes)
             process.Dispose();

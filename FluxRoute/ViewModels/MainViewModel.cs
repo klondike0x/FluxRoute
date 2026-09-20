@@ -140,6 +140,22 @@ public partial class MainViewModel : ObservableObject
     /// <item>закрытие приложения на UI-потоке.</item>
     /// </list>
     /// </summary>
+    /// <summary>
+    /// Фактический состав шагов завершения (в порядке выполнения). Используется координатором и
+    /// проверяется тестами: тесты работают с ЭТИМ списком, а не с собственной копией (ревью 12).
+    /// </summary>
+    internal List<(string Name, Func<Task> Step)> BuildShutdownSteps() =>
+    [
+        ("остановка поиска winws.exe", StopWinwsTrackingAsync),
+        ("остановка защиты", KillOwnedProtectionProcessesAsync),
+        ("draining TG-прокси", StopTgProxyOnExitAsync),
+        ("остановка хоста", App.PrepareShutdownAsync),
+        ("ожидание завершения процессов движка", AwaitPendingExitWaitsAsync)
+    ];
+
+    /// <summary>Имена шагов завершения в порядке выполнения — для тестов production-последовательности.</summary>
+    internal IReadOnlyList<string> ShutdownStepNames => BuildShutdownSteps().Select(step => step.Name).ToList();
+
     private async Task ShutdownApplicationAsync()
     {
         Interlocked.Increment(ref _shutdownSequenceRuns);
@@ -157,13 +173,7 @@ public partial class MainViewModel : ObservableObject
         // ═══ Ревью 11: порядок шагов задаёт ApplicationShutdownCoordinator — тот же компонент, что
         // покрыт тестами. Освобождение единственного экземпляра выполняет координатор ПОСЛЕДНИМ. ═══
         var coordinator = new Core.Helpers.ApplicationShutdownCoordinator(
-            [
-                ("остановка поиска winws.exe", StopWinwsTrackingAsync),
-                ("остановка защиты", KillOwnedProtectionProcessesAsync),
-                ("draining TG-прокси", StopTgProxyOnExitAsync),
-                ("остановка хоста", App.PrepareShutdownAsync),
-                ("ожидание завершения процессов движка", AwaitPendingExitWaitsAsync)
-            ],
+            BuildShutdownSteps(),
             App.ReleaseSingleInstanceForShutdown,
             ex => Debug.WriteLine($"Шаг завершения приложения: {ex.Message}"));
 

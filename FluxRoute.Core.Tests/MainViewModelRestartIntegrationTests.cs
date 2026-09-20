@@ -457,6 +457,86 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         throw new InvalidOperationException("Процесс движка не появился за 10 секунд.");
     }
 
+    /// <summary>
+    /// Ревью 12 (обязательное действие 7): гонка двух запусков. Старый трекер отменяется, новый
+    /// получает свой токен; отменённый трекер не выполняет WinDivert recovery и не перезапускает защиту.
+    /// </summary>
+    [Fact]
+    public async Task OldTracker_CancelledByNewLaunch_DoesNotRunDriverRecovery()
+    {
+        var inspector = new Mock<IWinDivertStateInspector>();
+        var firstQueryEntered = new TaskCompletionSource();
+
+        inspector
+            .Setup(i => i.QueryAsync(It.IsAny<CancellationToken>()))
+            .Returns<CancellationToken>(async ct =>
+            {
+                // Первый вызов (старый запуск) ждёт отмену; второй (новый запуск) отвечает сразу.
+                if (!firstQueryEntered.Task.IsCompleted)
+                {
+                    firstQueryEntered.SetResult();
+                    await Task.Delay(Timeout.Infinite, ct);
+                }
+
+                return new WinDivertStateSnapshot(WinDivertServiceState.Stopped, false, "STATE : 1 STOPPED");
+            });
+        inspector
+            .Setup(i => i.TryResetDriverAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        var vm = CreateViewModel(inspector.Object);
+        vm.WinwsSearchAttempts = 1;
+        vm.WinwsSearchIntervalMs = 10;
+        try
+        {
+            using var oldBat = StartEmptyBatProcess();
+
+            // Старый запуск: его трекер застревает в чтении состояния драйвера.
+            var oldTracker = vm.TrackWinwsForTestsAsync(oldBat);
+            await firstQueryEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // Новый запуск — его трекер отменяет токен предыдущего.
+            using var newBat = StartEmptyBatProcess();
+            await vm.TrackWinwsForTestsAsync(newBat).WaitAsync(TimeSpan.FromSeconds(20));
+
+            await oldTracker.WaitAsync(TimeSpan.FromSeconds(20));
+
+            // Старый (отменённый) сценарий не должен был ни сбросить драйвер, ни перезапустить защиту.
+            inspector.Verify(i => i.TryResetDriverAsync(It.IsAny<CancellationToken>()), Times.Never);
+            Assert.False(vm.IsRunning);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    /// <summary>
+    /// Ревью 12: проверяется именно состав production-последовательности (а не копия в тесте) —
+    /// последним шагом перед освобождением экземпляра идёт ожидание завершения процессов движка.
+    /// </summary>
+    [Fact]
+    public void ShutdownSteps_MatchProductionOrder()
+    {
+        var vm = CreateViewModel();
+        try
+        {
+            Assert.Equal(
+                [
+                    "остановка поиска winws.exe",
+                    "остановка защиты",
+                    "draining TG-прокси",
+                    "остановка хоста",
+                    "ожидание завершения процессов движка"
+                ],
+                vm.ShutdownStepNames);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
     /// <summary>Создаёт реальный профиль в каталоге движка и выбирает его.</summary>
     private void SelectRealProfile(MainViewModel vm)
     {

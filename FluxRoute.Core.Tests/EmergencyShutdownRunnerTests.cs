@@ -93,7 +93,10 @@ public sealed class EmergencyShutdownRunnerTests
             },
             ex => { errors.Add(ex); warnings.Add(ex.Message); })
         {
-            StopTimeout = TimeSpan.FromMilliseconds(50)
+            // Медленная, но завершающаяся остановка: интервал ожидания короче её длительности,
+            // а число попыток достаточно, чтобы дождаться (ревью 12).
+            StopTimeout = TimeSpan.FromMilliseconds(100),
+            MaxTimeouts = 5
         };
 
         runner.Run();
@@ -101,6 +104,34 @@ public sealed class EmergencyShutdownRunnerTests
         Assert.True(released);
         Assert.False(releasedWhileStopping, "экземпляр освобождён, пока остановка сервисов ещё выполнялась");
         Assert.NotEmpty(warnings);   // о задержке сообщено в журнал
+        Assert.False(runner.IsRunning);
+    }
+
+    /// <summary>
+    /// Ревью 12: при зависшей остановке аварийный путь не ждёт вечно — каждый истёкший интервал
+    /// запускает принудительную остановку, а после MaxTimeouts попыток процесс завершается с записью.
+    /// </summary>
+    [Fact]
+    public void Run_EscalatesAndGivesUp_WhenStopNeverCompletes()
+    {
+        var escalated = 0;
+        var released = false;
+        var errors = new List<Exception>();
+        var runner = new EmergencyShutdownRunner(
+            () => Task.Delay(Timeout.Infinite),
+            () => released = true,
+            errors.Add)
+        {
+            StopTimeout = TimeSpan.FromMilliseconds(30),
+            MaxTimeouts = 3,
+            ForceStop = () => Interlocked.Increment(ref escalated)
+        };
+
+        runner.Run();
+
+        Assert.Equal(3, escalated);
+        Assert.True(released);   // завершение всё равно доходит до освобождения экземпляра
+        Assert.Contains(errors, ex => ex.Message.Contains("завершаем процесс", StringComparison.Ordinal));
         Assert.False(runner.IsRunning);
     }
 
