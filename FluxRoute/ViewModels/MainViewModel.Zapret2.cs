@@ -262,44 +262,20 @@ public partial class MainViewModel
     }
 
     /// <summary>
-    /// Работает ли zapret2 (winws2). Проверяется и по состоянию сервиса, и по процессам из каталогов
-    /// zapret2: предусловие освобождения единственного экземпляра должно учитывать оба движка (ревью 15).
+    /// Работает ли СВОЙ zapret2 (winws2). Принадлежность определяется по пути исполняемого файла со
+    /// строгой границей каталога и без <c>MainModule</c> (ревью 16): чужой <c>winws2</c> не удерживает
+    /// единственный экземпляр, а процесс с недоступным путём считается «возможно своим».
     /// </summary>
     internal bool IsZapret2Running =>
-        (_zapret2StatusService?.Current.Winws2Running ?? false) || IsZapret2ProcessRunning();
+        OwnedProcessPolicy.CheckOwnership(GetZapret2EngineDirectories(), "winws2").MayBeOwned;
 
-    /// <summary>Есть ли живой winws2 из каталогов zapret2 (engine2, engine/zapret2, engine).</summary>
-    private bool IsZapret2ProcessRunning()
-    {
-        var roots = new[]
-        {
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine2"),
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine", "zapret2"),
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine")
-        }
-        .Select(path => Path.GetFullPath(path))
-        .ToArray();
-
-        foreach (var candidate in System.Diagnostics.Process.GetProcessesByName("winws2"))
-        {
-            try
-            {
-                var path = Path.GetFullPath(candidate.MainModule?.FileName ?? string.Empty);
-                if (roots.Any(root => path.StartsWith(root, StringComparison.OrdinalIgnoreCase)))
-                    return true;
-            }
-            catch
-            {
-                // Процесс завершился или недоступен — проверяем следующий.
-            }
-            finally
-            {
-                candidate.Dispose();
-            }
-        }
-
-        return false;
-    }
+    /// <summary>Каталоги движка zapret2 (engine2, engine/zapret2, engine).</summary>
+    private IReadOnlyList<string> GetZapret2EngineDirectories() =>
+    [
+        Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine2"),
+        Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine", "zapret2"),
+        Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine")
+    ];
 
     private string GetZapret2EngineDirectory()
     {

@@ -129,6 +129,68 @@ public static class OwnedProcessPolicy
         return killed;
     }
 
+    /// <summary>
+    /// Итог проверки процессов движка: сколько принадлежит FluxRoute и сколько имеют недоступный путь.
+    /// Недоступный путь означает, что процесс может оказаться своим, поэтому освобождать единственный
+    /// экземпляр нельзя, пока это не выяснено (ревью 16).
+    /// </summary>
+    public readonly record struct EngineProcessOwnership(int Owned, int Unknown)
+    {
+        /// <summary>Возможен ли свой процесс: подтверждён или его путь недоступен для чтения.</summary>
+        public bool MayBeOwned => Owned > 0 || Unknown > 0;
+    }
+
+    /// <summary>
+    /// Классифицирует процессы с указанным именем по каталогам движка: строгая граница каталога
+    /// (<c>engine-other</c> не принадлежит <c>engine</c>), а процесс с недоступным путём помечается как
+    /// «неизвестный». Пути берутся без <c>MainModule</c> (в production — <c>QueryFullProcessImageName</c>),
+    /// поэтому проверка не блокирует поток и не падает на чужих процессах с правами выше (ревью 16).
+    /// </summary>
+    public static EngineProcessOwnership ClassifyOwnership(
+        IEnumerable<EngineProcessInfo> processes,
+        IReadOnlyList<string> engineDirectories,
+        string processName)
+    {
+        ArgumentNullException.ThrowIfNull(processes);
+        ArgumentNullException.ThrowIfNull(engineDirectories);
+        ArgumentException.ThrowIfNullOrWhiteSpace(processName);
+
+        var owned = 0;
+        var unknown = 0;
+
+        foreach (var process in processes)
+        {
+            if (!string.Equals(process.ProcessName, processName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (string.IsNullOrWhiteSpace(process.ExecutablePath))
+            {
+                unknown++;
+                continue;
+            }
+
+            if (engineDirectories.Any(directory => IsInsideDirectory(process.ExecutablePath, directory)))
+                owned++;
+        }
+
+        return new EngineProcessOwnership(owned, unknown);
+    }
+
+    /// <summary>Проверяет реальные процессы системы (путь получается без <c>MainModule</c>).</summary>
+    public static EngineProcessOwnership CheckOwnership(
+        IReadOnlyList<string> engineDirectories,
+        string processName,
+        Func<int, string?>? pathResolver = null)
+    {
+        ArgumentNullException.ThrowIfNull(engineDirectories);
+        ArgumentException.ThrowIfNullOrWhiteSpace(processName);
+
+        return ClassifyOwnership(
+            EnumerateEngineProcesses(pathResolver ?? ProcessPathResolver.Resolve),
+            engineDirectories,
+            processName);
+    }
+
     /// <summary>Принадлежит ли процесс FluxRoute по пути исполняемого файла.</summary>
     public static bool IsOwned(EngineProcessInfo process, string engineDirectory)
     {
