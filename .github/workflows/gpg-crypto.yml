@@ -1,0 +1,63 @@
+name: GPG real crypto
+
+# Ревью 6: настоящая криптографическая проверка подписи манифеста выполняется отдельным job'ом
+# с установленным GnuPG и обязательным флагом GPG_REQUIRE_REAL_CRYPTO=1 — там тест не может
+# «тихо пройти»: если криптография недоступна, он падает.
+on:
+  push:
+    branches:
+      - main
+      - master
+      - nightly
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gpg-verify:
+    name: Real GPG signature verification
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install GnuPG
+        run: choco install gnupg --no-progress --yes
+
+      - name: Ensure gpg is available
+        shell: pwsh
+        run: |
+          $gpg = Get-Command gpg -ErrorAction SilentlyContinue
+          if (-not $gpg) {
+            $candidate = Join-Path $env:ProgramFiles 'GnuPG\bin\gpg.exe'
+            if (-not (Test-Path $candidate)) { throw 'GnuPG не установлен: реальная проверка подписи невозможна.' }
+            $env:PATH = "$env:PATH;$env:ProgramFiles\GnuPG\bin"
+          }
+          & gpg --version
+
+      - name: Restore and build
+        run: |
+          dotnet restore FluxRoute.slnx --force
+          dotnet build FluxRoute.slnx -c Debug --no-incremental -v q
+
+      - name: Real GPG crypto test (must actually run)
+        env:
+          GPG_REQUIRE_REAL_CRYPTO: '1'
+        shell: pwsh
+        run: |
+          dotnet test FluxRoute.slnx -c Debug --no-build --nologo `
+            --filter "FullyQualifiedName~GpgVerifier_VerifiesRealSignature_WhenGpgIsInstalled" `
+            --logger "console;verbosity=detailed"
+          if ($LASTEXITCODE -ne 0) { throw "Реальная проверка GPG-подписи не прошла (exit $LASTEXITCODE)." }

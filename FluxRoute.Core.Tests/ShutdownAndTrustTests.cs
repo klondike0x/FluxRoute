@@ -447,16 +447,15 @@ public sealed class UpdateSignaturePolicyTests
         }
     }
 
-    [Fact]
+    [RealGpgFact]
     public async Task GpgVerifier_VerifiesRealSignature_WhenGpgIsInstalled()
     {
+        // ═══ Ревью 6: тест выполняется только там, где реальная криптография возможна, и тогда
+        // окружение недоступности — явный пропуск (Skip), а не «тихо пройденный» тест.
+        // В CI с GPG_REQUIRE_REAL_CRYPTO=1 тест обязан выполниться и упасть при неудаче. ═══
         var gpgPath = GpgSignatureVerifier.FindGpgPath();
-        if (gpgPath is null)
-        {
-            // Без gpg реальную подпись проверить нечем: политика «нет gpg → пропускаем проверку»
-            // покрыта тестами выше, здесь проверяется именно криптография.
-            return;
-        }
+        Assert.NotNull(gpgPath);
+        var enforcing = Environment.GetEnvironmentVariable(RealGpgFactAttribute.RequireEnvironmentVariable) == "1";
 
         var directory = Path.Combine(Path.GetTempPath(), "FluxRouteGpgReal", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -492,21 +491,16 @@ public sealed class UpdateSignaturePolicyTests
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                // ═══ Ревью 5: окружение может не позволить даже запустить gpg (например, «Access denied»
-                // при старте процесса). Это не дефект приложения — честно пропускаем тест. ═══
-                Console.WriteLine($"gpg недоступен для реальной криптографии ({ex.GetType().Name}: {ex.Message}) — проверка пропущена.");
+                Assert.Fail($"gpg недоступен для реальной криптографии ({ex.GetType().Name}: {ex.Message})"
+                    + (enforcing ? " — проверка обязательна в этом окружении." : string.Empty));
                 return;
             }
 
             if (generated.ExitCode != 0)
             {
-                // ═══ Ревью 4–5: тест выполняет настоящую криптографию, но в окружении может не быть
-                // рабочего gpg-agent (например, сборка gpg из Git for Windows не умеет его запускать)
-                // или не хватать прав. Тогда честно пропускаем — сама проверка подписи (импорт ключа
-                // + --verify) агента не требует и проверяется ниже и в тестах политики. ═══
-                Console.WriteLine(
-                    $"gpg не смог создать ключ (exit {generated.ExitCode}): {generated.StandardError.Trim()}. "
-                    + "Проверка реальной подписи пропущена — нужен рабочий gpg-agent.");
+                // ═══ Ревью 6: атрибут [RealGpgFact] уже проверил возможность криптографии, поэтому
+                // здесь отказ — это ошибка окружения, о которой надо сообщить явно. ═══
+                Assert.Fail($"gpg не смог создать ключ (exit {generated.ExitCode}): {generated.StandardError.Trim()}.");
                 return;
             }
 

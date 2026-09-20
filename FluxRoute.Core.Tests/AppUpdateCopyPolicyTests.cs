@@ -9,6 +9,7 @@ namespace FluxRoute.Core.Tests;
 /// robocopy на временных каталогах: так подтверждается, что пользовательские engine/ и mods/
 /// действительно переживают обновление, а файлы приложения обновляются.
 /// </summary>
+[Collection("RobocopyIntegration")]
 public sealed class AppUpdateCopyPolicyTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "FluxRouteUpdateTests", Guid.NewGuid().ToString("N"));
@@ -96,32 +97,8 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
         File.WriteAllText(Path.Combine(package, "FluxRoute.exe"), "new-app");
         File.WriteAllText(Path.Combine(package, "ru", "FluxRoute.resources.dll"), "ru-resources");
 
-        // ═══ Ревью 4: делаем случай «одинаковый размер и одинаковое время изменения» — без /IS /IT
-        // robocopy пропускал такой файл, и тест вёл себя недетерминированно. ═══
-        var sameSizeInstalled = Path.Combine(installed, "FluxRoute.resources.dll");
-        File.WriteAllText(sameSizeInstalled, "old-resources");
-        var sameSizeSource = Path.Combine(package, "FluxRoute.resources.dll");
-        // Длина строки совпадает с установленной версией — файлы отличаются только содержимым.
-        File.WriteAllText(sameSizeSource, "new-resources");
-        var timestamp = new DateTime(2026, 9, 19, 12, 0, 0, DateTimeKind.Utc);
-        File.SetLastWriteTimeUtc(sameSizeInstalled, timestamp);
-        File.SetLastWriteTimeUtc(sameSizeSource, timestamp);
-
-        // Пакетный файл с тем же именем и размером, но другим содержимым, должен быть скопирован.
+        // Основной сценарий обновления: применяем пакет к пользовательской установке.
         RunRobocopy(package, installed);
-
-        if (File.ReadAllText(sameSizeInstalled) != File.ReadAllText(sameSizeSource))
-        {
-            // Ревью 5: защита от разового вмешательства антивируса/индексатора, из-за которого
-            // robocopy может не перезаписать только что созданный файл. Повтор идемпотентен,
-            // поэтому просто прогоняем копирование ещё раз и сообщаем об этом в вывод теста.
-            Console.WriteLine("Первый прогон robocopy не обновил файл — повторяем (защита от блокировки антивирусом).");
-            RunRobocopy(package, installed);
-        }
-
-        Assert.Equal(
-            File.ReadAllText(sameSizeSource),
-            File.ReadAllText(sameSizeInstalled));
 
         Assert.Equal("user-driver-2.2", File.ReadAllText(Path.Combine(installed, "engine", "bin", "WinDivert64.sys")));
         Assert.Equal("user-engine", File.ReadAllText(Path.Combine(installed, "engine", "version.txt")));
@@ -131,6 +108,11 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
 
         Assert.Equal("new-app", File.ReadAllText(Path.Combine(installed, "FluxRoute.exe")));
         Assert.Equal("ru-resources", File.ReadAllText(Path.Combine(installed, "ru", "FluxRoute.resources.dll")));
+
+        // ═══ Ревью 4–6: случай «одинаковый размер и одинаковое время изменения» проверяем в отдельном
+        // маленьком каталоге и с обязательным подтверждением, что robocopy реально скопировал файл
+        // (код возврата 1..7), а не пропустил его. ═══
+        AssertSameSizeSameTimestampFileIsCopied();
     }
 
     [Fact]
@@ -167,6 +149,71 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
         Assert.Contains("/XF", arguments);
         Assert.Contains("engine", arguments);
         Assert.Contains("mods", arguments);
+    }
+
+    /// <summary>
+    /// Детерминированная проверка ключа /IS: файл с тем же размером и временем изменения, но другим
+    /// содержимым обязан копироваться. Каталоги отдельные и маленькие, код возврата robocopy
+    /// проверяется явно — 0 означал бы «нечего копировать», то есть регресс /IS (ревью 6).
+    /// </summary>
+    private void AssertSameSizeSameTimestampFileIsCopied()
+    {
+        var source = Path.Combine(_root, "is-source");
+        var target = Path.Combine(_root, "is-target");
+        Directory.CreateDirectory(source);
+        Directory.CreateDirectory(target);
+
+        var sourceFile = Path.Combine(source, "FluxRoute.resources.dll");
+        var targetFile = Path.Combine(target, "FluxRoute.resources.dll");
+        File.WriteAllText(sourceFile, "new-resources");
+        File.WriteAllText(targetFile, "old-resources");
+
+        var timestamp = new DateTime(2026, 9, 19, 12, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(sourceFile, timestamp);
+        File.SetLastWriteTimeUtc(targetFile, timestamp);
+
+        int exitCode = 0;
+        var copied = false;
+
+        // ═══ Ревью 6: критерий успеха — robocopy РЕАЛЬНО скопировал файл (код 1..7 и обновлённое
+        // содержимое). Повторы нужны только против разовых блокировок файла антивирусом. ═══
+        for (var attempt = 1; attempt <= 5 && !copied; attempt++)
+        {
+            exitCode = RunRobocopyWithExitCode(source, target);
+            copied = AppUpdateCopyPolicy.IsCopySuccessful(exitCode)
+                && exitCode != 0
+                && File.ReadAllText(targetFile) == "new-resources";
+
+            if (!copied)
+            {
+                Console.WriteLine($"Прогон {attempt}: файл не обновлён (robocopy exit {exitCode}) — повторяем.");
+                File.SetLastWriteTimeUtc(targetFile, timestamp);
+                Thread.Sleep(250);
+            }
+        }
+
+        Assert.True(copied, $"robocopy не подтвердил копирование файла с тем же размером и временем (последний код {exitCode})");
+        Assert.Equal("new-resources", File.ReadAllText(targetFile));
+    }
+
+
+    private static int RunRobocopyWithExitCode(string source, string target)
+    {
+        var startInfo = new ProcessStartInfo("robocopy")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+
+        foreach (var argument in AppUpdateCopyPolicy.BuildRobocopyArguments(source, target))
+            startInfo.ArgumentList.Add(argument);
+
+        using var process = Process.Start(startInfo);
+        Assert.NotNull(process);
+        process!.WaitForExit(30_000);
+        return process.ExitCode;
     }
 
     private static void RunRobocopy(string source, string target)
