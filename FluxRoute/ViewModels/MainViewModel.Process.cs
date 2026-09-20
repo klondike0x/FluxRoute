@@ -435,20 +435,22 @@ public partial class MainViewModel
     /// true — запуск нажал пользователь: бюджет автоматических повторов сбрасывается, и после
     /// сбоя движка пользователь снова получает полную попытку восстановления (ревью 2).
     /// </param>
-    private void StartProtection(bool userInitiated = false)
+    /// <returns>true — запуск действительно инициирован; false — запуск не состоялся (нет стратегии,
+    /// нет BAT, уже запущено, приложение завершается) — ревью 10.</returns>
+    private bool StartProtection(bool userInitiated = false)
     {
         // ═══ Ревью 4: после MarkShutdown() защиту не поднимаем — ни вручную, ни отложенным
         // callback'ом (иначе winws.exe стартовал уже во время закрытия приложения). ═══
         if (_protectionLifecycle.IsShuttingDown || _isCleaningUp)
         {
             AddZapretLog("⏹ Запуск защиты отменён: приложение завершается.");
-            return;
+            return false;
         }
 
         if (IsRunning)
         {
             AddZapretLog("Процесс уже запущен.");
-            return;
+            return false;
         }
 
         // ═══ Ревью 9 (среднее): проверки выполняются ДО смены поколения и сброса бюджета. Иначе
@@ -459,14 +461,14 @@ public partial class MainViewModel
         {
             Logs.Add("Стратегия не выбрана.");
             AddToRecentLogs("❌ Стратегия не выбрана");
-            return;
+            return false;
         }
 
         if (!File.Exists(SelectedProfile.FullPath))
         {
             Logs.Add($"BAT не найден: {SelectedProfile.FullPath}");
             AddToRecentLogs("❌ BAT не найден");
-            return;
+            return false;
         }
 
         // ═══ v1.7.2 (ревью 3): новое поколение и снятие признака «остановлено пользователем».
@@ -484,7 +486,7 @@ public partial class MainViewModel
         if (IsZapret2Selected)
         {
             _ = StartZapret2Async();
-            return;
+            return true;
         }
 
         try
@@ -495,17 +497,19 @@ public partial class MainViewModel
             if (ProfileBatLauncher.TryCreateLaunchPlan(SelectedProfile.FullPath, EngineDir, out var plan, out var parseError) && plan is not null)
             {
                 StartWinwsDirect(plan);
-                return;
+                return true;
             }
 
             AddZapretLog($"⚠️ Прямой запуск winws.exe недоступен: {parseError}");
             AddZapretLog("⚠️ Использую совместимый запуск через BAT/cmd.exe.");
             StartViaBatFallback();
+            return true;
         }
         catch (Exception ex)
         {
             Logs.Add($"Ошибка запуска: {ex.Message}");
             AddToRecentLogs("❌ Ошибка запуска");
+            return false;
         }
     }
 
@@ -576,8 +580,9 @@ public partial class MainViewModel
             return false;
         }
 
-        StartProtection(userInitiated: false);
-        return true;
+        // ═══ Ревью 10: возвращаем ФАКТИЧЕСКИЙ результат запуска, а не только решение стража: иначе
+        // автозапуск считался успешным, когда защита не поднималась (нет стратегии, нет BAT, ошибка). ═══
+        return StartProtection(userInitiated: false);
     }
 
     /// <summary>Ограниченно ждёт выполнения автозапуска на UI-потоке.</summary>
@@ -869,7 +874,10 @@ public partial class MainViewModel
 
         try
         {
-            var snapshot = await _winDivertInspector.QueryAsync().ConfigureAwait(false);
+            var snapshot = await _winDivertInspector.QueryAsync(ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested)
+                return;
+
             var report = WinwsExitDiagnostics.Describe(
                 exitCode: null,
                 error: "процесс не обнаружен после запуска (завершился до опроса)",
@@ -896,8 +904,12 @@ public partial class MainViewModel
             if (!advice.RetryAfterDriverReset && !advice.RebootRequired)
                 return;
 
-            await HandleImmediateWinwsExitAsync(allowDriverRetry: advice.RetryAfterDriverReset)
+            await HandleImmediateWinwsExitAsync(allowDriverRetry: advice.RetryAfterDriverReset, ct: ct)
                 .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Отмена (Stop пользователя или новый запуск) — молча выходим: диагностика не нужна (ревью 10).
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -907,15 +919,26 @@ public partial class MainViewModel
     }
 
     /// <summary>
+    /// Тестовый шов: имитирует неожиданное завершение движка (<c>IsRunning = false</c> без явного Stop
+    /// пользователя) — так проверяются реальные автоматические перезапуски и расход бюджета (ревью 10).
+    /// </summary>
+    internal void SimulateEngineExitForTests() => StopProtection(userInitiated: false);
+
+    /// <summary>
     /// Разбирает причину мгновенного выхода winws.exe: проверяет состояние службы драйвера WinDivert,
     /// при необходимости освобождает драйвер и повторяет запуск один раз, а если состояние без
     /// перезагрузки неисправимо — сообщает об этом прямо (issue #100).
     /// </summary>
-    private async Task HandleImmediateWinwsExitAsync(bool allowDriverRetry)
+    private async Task HandleImmediateWinwsExitAsync(bool allowDriverRetry, CancellationToken ct = default)
     {
+        if (ct.IsCancellationRequested)
+            return;
+
         try
         {
-            var snapshot = await _winDivertInspector.QueryAsync().ConfigureAwait(false);
+            var snapshot = await _winDivertInspector.QueryAsync(ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested)
+                return;
             var driverFileMissing = !DriverFilesPresent();
             var alreadyRetried = _winwsImmediateExitAttempts >= 1;
             var advice = WinDivertPreflightPolicy.AdviseAfterImmediateExit(
@@ -934,7 +957,12 @@ public partial class MainViewModel
                 return;
 
             _winwsImmediateExitAttempts++;
-            var released = await _winDivertInspector.TryResetDriverAsync().ConfigureAwait(false);
+            if (ct.IsCancellationRequested)
+                return;
+
+            var released = await _winDivertInspector.TryResetDriverAsync(ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested)
+                return;
             if (!released)
             {
                 await RunOnUiThreadAsync(() =>
@@ -947,7 +975,14 @@ public partial class MainViewModel
             }
 
             // Даём Windows завершить выгрузку драйвера и пробуем поднять защиту ещё раз.
-            await Task.Delay(800).ConfigureAwait(false);
+            try
+            {
+                await Task.Delay(800, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
 
             // ═══ v1.7.2 (ревью 2): автоматический повтор — барьер и предохранитель проверяются
             // внутри UI-callback, поэтому Stop пользователя, нажатый за время ожидания, отменяет повтор.
@@ -970,6 +1005,26 @@ public partial class MainViewModel
     /// <summary>Есть ли на месте файлы драйвера WinDivert (64-битный или 32-битный).</summary>
     private bool DriverFilesPresent() =>
         File.Exists(WinDivertSys64Path) || File.Exists(WinDivertSysPath);
+
+    /// <summary>Время ожидания завершения своего процесса после Kill (в фоне, UI-поток не блокируется).</summary>
+    private const int ProcessExitWaitMs = 3000;
+
+    /// <summary>
+    /// Ждёт завершения уже убитого процесса в фоне: ожидание нужно, чтобы файлы движка освободились,
+    /// но блокировать UI-поток оно не должно (ревью 10).
+    /// </summary>
+    private static void WaitForExitInBackground(Process process, int milliseconds) =>
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                process.WaitForExit(milliseconds);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Debug.WriteLine($"Ожидание завершения процесса {process.Id} не выполнено: {ex.Message}");
+            }
+        });
 
     /// <summary>Число попыток поиска winws.exe после старта BAT (по умолчанию 100 = ~10 секунд).</summary>
     internal int WinwsSearchAttempts { get; set; } = 100;
@@ -1158,9 +1213,10 @@ public partial class MainViewModel
             {
                 using var p = Process.GetProcessById((int)pid);
                 p.Kill(entireProcessTree: true);
-                // Ограниченное ожидание уже убитого процесса (а не блокирующее чтение вывода живого):
-                // нужно, чтобы файлы движка освободились до возврата из остановки (AGENTS 02-ASYNC).
-                p.WaitForExit(1500);
+                // ═══ Ревью 10: ожидание освобождения файлов движка выполнялось синхронно и могло
+                // подвесить UI-поток. Теперь ожидание идёт в фоне (Task.Run), а вызывающий код при
+                // необходимости дожидается его асинхронно. ═══
+                WaitForExitInBackground(p, ProcessExitWaitMs);
                 killed++;
             }
             catch
@@ -1200,6 +1256,12 @@ public partial class MainViewModel
     /// каталога движка приложения (ревью 3). Глобальный <c>taskkill /IM winws.exe</c> не используется,
     /// чтобы не убить движок другого приложения.
     /// </summary>
+    /// <summary>
+    /// Останавливает свои процессы защиты НЕ блокируя UI-поток (ревью 10): сама остановка выполняется
+    /// в фоне, ожидание завершения процессов — тоже.
+    /// </summary>
+    internal Task KillOwnedProtectionProcessesAsync() => Task.Run(KillOwnedProtectionProcesses);
+
     internal void KillOwnedProtectionProcesses()
     {
         var killed = 0;
@@ -1213,7 +1275,7 @@ public partial class MainViewModel
                     continue;
 
                 process.Kill(entireProcessTree: true);
-                process.WaitForExit(3000);
+                WaitForExitInBackground(process, ProcessExitWaitMs);
                 killed++;
             }
             catch
@@ -1229,7 +1291,7 @@ public partial class MainViewModel
             try
             {
                 candidate.Kill(entireProcessTree: true);
-                candidate.WaitForExit(3000);
+                WaitForExitInBackground(candidate, ProcessExitWaitMs);
                 killed++;
             }
             catch
@@ -1244,6 +1306,17 @@ public partial class MainViewModel
 
         if (killed > 0)
             AddZapretLog($"Остановлено своих процессов защиты: {killed}");
+
+        // ═══ Ревью 10: метод вызывается только из последовательности завершения приложения, поэтому
+        // состояние модели всегда приводится к «защита остановлена»: интерфейс и логика завершения не
+        // должны считать защиту работающей, даже если завершать уже было нечего (движок вышел сам). ═══
+        _runningProcess = null;
+        _trackedPids = [];
+        _startedViaBatFallback = false;
+        ReleaseOwnedWinwsProcesses();
+        CleanupCaptureBat();
+        StatusText = "Остановлено";
+        IsRunning = false;
     }
 
     /// <summary>Освобождает ссылки на отслеживаемые процессы winws.exe.</summary>

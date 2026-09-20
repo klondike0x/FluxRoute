@@ -121,10 +121,44 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+    /// <summary>
+    /// ЕДИНАЯ последовательность завершения приложения (ревью 10). Используется всеми путями:
+    /// закрытие окна, меню/трей, путь обновления и аварийный <c>OnExit</c>. Порядок:
+    /// <list type="number">
+    /// <item>запрет новых запусков защиты и отмена фоновых операций VM (оркестраторы, таймеры, трекер BAT);</item>
+    /// <item>остановка собственных процессов защиты (<c>winws.exe</c>) — иначе новая копия могла бы
+    /// запуститься, пока движок старой ещё работает;</item>
+    /// <item>draining TG-прокси;</item>
+    /// <item>остановка хоста (внутри отменяется восстановление DoH);</item>
+    /// <item><b>освобождение единственного экземпляра — последним шагом</b>;</item>
+    /// <item>закрытие приложения на UI-потоке.</item>
+    /// </list>
+    /// </summary>
     private async Task ShutdownApplicationAsync()
     {
         Interlocked.Increment(ref _shutdownSequenceRuns);
 
+        // 1. Больше не запускаем защиту и отменяем фоновые операции этой модели представления.
+        try
+        {
+            Cleanup();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Debug.WriteLine($"Ошибка очистки ресурсов при выходе: {ex.Message}");
+        }
+
+        // 2. Останавливаем ТОЛЬКО свои процессы защиты (winws.exe из дерева BAT и каталога движка).
+        try
+        {
+            await KillOwnedProtectionProcessesAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AddZapretLog($"⚠️ Ошибка остановки процессов защиты при выходе: {ex.Message}");
+        }
+
+        // 3. Draining TG-прокси.
         try
         {
             await StopTgProxyOnExitAsync().ConfigureAwait(true);
@@ -134,6 +168,7 @@ public partial class MainViewModel : ObservableObject
             AddTgProxyLog($"⚠ Ошибка остановки TG-прокси при выходе: {ex.Message}");
         }
 
+        // 4. Хост (внутри StopHostAsync отменяется восстановление DoH и ожидается его завершение).
         try
         {
             await App.PrepareShutdownAsync().ConfigureAwait(true);
@@ -141,6 +176,17 @@ public partial class MainViewModel : ObservableObject
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             Logs.Add($"⚠️ Ошибка остановки хоста при выходе: {ex.Message}");
+        }
+
+        // 5. Единственный экземпляр освобождается ПОСЛЕДНИМ: только когда защита, прокси и хост
+        //    остановлены, новая копия приложения может занять место (ревью 10).
+        try
+        {
+            App.ReleaseSingleInstanceForShutdown();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Debug.WriteLine($"Ошибка освобождения единственного экземпляра: {ex.Message}");
         }
 
         // ═══ Ревью 8: Shutdown() вправе вызывать только UI-поток приложения. Если последовательность
@@ -1128,7 +1174,13 @@ public partial class MainViewModel : ObservableObject
     private Process? _runningProcess;
     private CancellationTokenSource? _hideWindowsCts;
     private volatile HashSet<uint> _trackedPids = [];
-    private string EngineDir => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine");
+    /// <summary>
+    /// Тестовый шов: подмена каталога движка, чтобы интеграционные тесты работали в своём каталоге и
+    /// не создавали профили рядом с тестовой сборкой (ревью 10).
+    /// </summary>
+    internal string? EngineDirOverride { get; set; }
+
+    private string EngineDir => EngineDirOverride ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine");
 
     private readonly IUpdaterService _updater;
     private readonly IAppUpdaterService _appUpdater;
@@ -2471,6 +2523,11 @@ public partial class MainViewModel : ObservableObject
     // ── Cleanup ──
     public void Cleanup()
     {
+        // ═══ Ревью 10: последовательность завершения вызывает очистку сама, а тот же метод вызывается
+        // ещё и при закрытии окна — повторный вызов не должен трогать уже освобождённые ресурсы. ═══
+        if (_isCleaningUp)
+            return;
+
         _isCleaningUp = true;
         // ═══ v1.7.2 (ревью): приложение завершается — автоматические перезапуски защиты запрещены,
         // иначе отложенный callback мог поднять winws.exe уже после закрытия окна.

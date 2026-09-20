@@ -337,21 +337,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        _logger?.LogInformation("Main window is closing. Starting application shutdown cleanup.");
+        _logger?.LogInformation("Main window is closing. Waiting for the shared shutdown sequence.");
 
-        // Останавливаем winws.exe через ViewModel
-        if (_vm.IsRunning)
-            _vm.StopCommand.Execute(null);
-
-        // TG WS Proxy останавливается в асинхронном пути завершения (ConfirmCloseAsync),
-        // который дожидается draining сессий (ревью 4).
-
-        // Очищаем ресурсы ViewModel (останавливаем оркестратор и таймеры)
-        _vm.Cleanup();
-
-        // Завершаем только СВОИ процессы защиты (профиль FluxRoute + драйвер WinDivert):
-        // глобальный taskkill мог убить winws.exe другого приложения (ревью 3).
-        _vm.KillOwnedProtectionProcesses();
+        // ═══ Ревью 10: остановку защиты, TG-прокси, хоста и освобождение единственного экземпляра
+        // выполняет ОДНА последовательность (MainViewModel.ShutdownApplicationAsync), причём экземпляр
+        // освобождается последним. Раньше здесь после освобождения экземпляра дополнительно завершались
+        // процессы защиты — в этот промежуток новая копия могла захватить блокировку. ═══
+        _ = _vm.EnsureShutdownStartedAsync();
 
         _trayIcon.ShowRequested -= OnTrayShowRequested;
         _trayIcon.ExitRequested -= OnTrayExitRequested;

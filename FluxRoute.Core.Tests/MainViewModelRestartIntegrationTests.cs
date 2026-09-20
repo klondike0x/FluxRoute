@@ -20,11 +20,11 @@ public sealed class MainViewModelIntegrationCollection;
 ///
 /// Проверяется связка «барьер + сброс бюджета» (issue #99): раньше <c>StartProtection()</c> безусловно
 /// вызывал <c>ResetRestartLimiter()</c>, поэтому каждый автоматический перезапуск заново выдавал полный
-/// бюджет и цикл перезапусков мог продолжаться бесконечно. Дополнительно проверяются единая операция
-/// завершения приложения и диагностика отсутствующего winws.exe (issue #100, ревью 8).
+/// бюджет и цикл перезапусков мог продолжаться бесконечно.
 ///
-/// Тесты идут тем же путём, что и приложение. Каталог движка пуст, поэтому профиль не запускается:
-/// проверяется решение стража, а не запуск процессов.
+/// Ревью 10: тесты больше не ограничиваются решением стража. Профиль создаётся реально, поэтому
+/// <c>StartProtection()</c> фактически поднимает защиту, а результат автозапуска отражает РЕАЛЬНЫЙ
+/// исход запуска — это отдельно проверяется для успешного старта и для старта без стратегии.
 /// </summary>
 [Collection("MainViewModelIntegration")]
 public sealed class MainViewModelRestartIntegrationTests : IDisposable
@@ -34,14 +34,54 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
     public MainViewModelRestartIntegrationTests() => Directory.CreateDirectory(_root);
 
     [Fact]
+    public async Task AutomaticStart_WithRealProfile_ReportsActualSuccess()
+    {
+        var vm = CreateViewModel();
+        try
+        {
+            SelectRealProfile(vm);
+
+            Assert.True(await vm.StartProtectionAutomaticallyForTests());
+            Assert.True(vm.IsRunning);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    [Fact]
+    public async Task AutomaticStart_WithoutProfile_ReportsFailure()
+    {
+        var vm = CreateViewModel();
+        try
+        {
+            // Профиля нет: автозапуск не состоялся и не должен отчитываться успехом (ревью 10).
+            Assert.False(await vm.StartProtectionAutomaticallyForTests());
+            Assert.False(vm.IsRunning);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    [Fact]
     public async Task AutomaticRestarts_ExhaustBudget_AndAreRefused()
     {
         var vm = CreateViewModel();
         try
         {
+            SelectRealProfile(vm);
+
             var results = new List<bool>();
             for (var i = 0; i < 6; i++)
+            {
                 results.Add(await vm.StartProtectionAutomaticallyForTests());
+
+                // Движок завершился сам (как при сбое) — следующий автозапуск снова проходит барьер.
+                vm.SimulateEngineExitForTests();
+            }
 
             Assert.Equal([true, true, true, true, true, false], results);
         }
@@ -51,10 +91,55 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task AutomaticStart_DoesNotRestoreBudget_ByItself()
+    {
+        var vm = CreateViewModel();
+        try
+        {
+            SelectRealProfile(vm);
+
+            for (var i = 0; i < 5; i++)
+            {
+                Assert.True(await vm.StartProtectionAutomaticallyForTests());
+                vm.SimulateEngineExitForTests();
+            }
+
+            // Бюджет исчерпан и сам по себе не восстанавливается автоматическими запусками.
+            Assert.False(await vm.StartProtectionAutomaticallyForTests());
+            Assert.False(await vm.StartProtectionAutomaticallyForTests());
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    [Fact]
+    public async Task UserStop_BlocksFollowingAutomaticRestarts()
+    {
+        var vm = CreateViewModel();
+        try
+        {
+            SelectRealProfile(vm);
+
+            Assert.True(await vm.StartProtectionAutomaticallyForTests());
+
+            // Явный Stop пользователя запрещает автоматические перезапуски до следующего запуска.
+            vm.StopCommand.Execute(null);
+
+            Assert.False(await vm.StartProtectionAutomaticallyForTests());
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
     /// <summary>
-    /// Ревью 9 (среднее): неудачный ручной запуск (стратегия не выбрана, BAT отсутствует) не должен
-    /// восстанавливать бюджет и снимать признак «остановлено пользователем»: иначе цикл перезапусков
-    /// (issue #99) возобновлялся бы без реального запуска защиты.
+    /// Ревью 9–10 (среднее): неудачный ручной запуск (стратегия не выбрана) не должен восстанавливать
+    /// бюджет и снимать признак «остановлено пользователем»: иначе цикл перезапусков (issue #99)
+    /// возобновлялся бы без реального запуска защиты.
     /// </summary>
     [Fact]
     public async Task FailedUserStart_DoesNotRestoreBudget()
@@ -77,49 +162,8 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task AutomaticStart_DoesNotRestoreBudget_ByItself()
-    {
-        var vm = CreateViewModel();
-        try
-        {
-            for (var i = 0; i < 5; i++)
-            {
-                Assert.True(await vm.StartProtectionAutomaticallyForTests());
-            }
-
-            // Бюджет исчерпан и сам по себе не восстанавливается автоматическими запусками.
-            Assert.False(await vm.StartProtectionAutomaticallyForTests());
-            Assert.False(await vm.StartProtectionAutomaticallyForTests());
-            Assert.False(await vm.StartProtectionAutomaticallyForTests());
-        }
-        finally
-        {
-            vm.Cleanup();
-        }
-    }
-
-    [Fact]
-    public async Task UserStop_BlocksFollowingAutomaticRestarts()
-    {
-        var vm = CreateViewModel();
-        try
-        {
-            Assert.True(await vm.StartProtectionAutomaticallyForTests());
-
-            // Явный Stop пользователя запрещает автоматические перезапуски до следующего запуска.
-            vm.StopCommand.Execute(null);
-
-            Assert.False(await vm.StartProtectionAutomaticallyForTests());
-        }
-        finally
-        {
-            vm.Cleanup();
-        }
-    }
-
     /// <summary>
-    /// Ревью 8: завершение приложения — одна разделяемая операция. Все пути (кнопка, трей, обновление)
+    /// Ревью 9: завершение приложения — одна разделяемая операция. Все пути (кнопка, трей, обновление)
     /// получают одну и ту же задачу, а последовательность выполняется ровно один раз.
     /// </summary>
     [Fact]
@@ -139,6 +183,31 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
 
             Assert.Equal(1, vm.ShutdownSequenceRuns);
             Assert.True(vm.IsApplicationShutdownRequested);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    /// <summary>
+    /// Ревью 10: в последовательности завершения останавливается и защита — процесс движка больше не
+    /// может работать, пока новая копия приложения уже заняла единственный экземпляр.
+    /// </summary>
+    [Fact]
+    public async Task EnsureShutdownStarted_StopsProtection_BeforeSequenceCompletes()
+    {
+        var vm = CreateViewModel();
+        try
+        {
+            SelectRealProfile(vm);
+            Assert.True(await vm.StartProtectionAutomaticallyForTests());
+            Assert.True(vm.IsRunning);
+
+            await vm.RequestApplicationShutdownAsync();
+            await vm.EnsureShutdownStartedAsync().WaitAsync(TimeSpan.FromSeconds(15));
+
+            Assert.False(vm.IsRunning);
         }
         finally
         {
@@ -203,12 +272,119 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
                 StringComparison.Ordinal);
 
             // Самое важное: драйвер не сбрасывался под возможной новой защитой.
-            inspector.Verify(i => i.TryResetDriverAsync(), Times.Never);
+            inspector.Verify(i => i.TryResetDriverAsync(It.IsAny<CancellationToken>()), Times.Never);
         }
         finally
         {
             vm.Cleanup();
         }
+    }
+
+    /// <summary>
+    /// Ревью 10 (обязательное действие 3): отмена во время ЗАБЛОКИРОВАННОГО чтения состояния драйвера
+    /// не приводит ни к сбросу драйвера, ни к автоматическому перезапуску: диагностика прерывается.
+    /// </summary>
+    [Fact]
+    public async Task Diagnostics_CancelledWhileQueryingDriver_DoesNotResetDriverOrRestart()
+    {
+        var inspector = new Mock<IWinDivertStateInspector>();
+
+        // Чтение состояния «зависает», пока не отменят токен, — имитация занятого драйвера.
+        inspector
+            .Setup(i => i.QueryAsync(It.IsAny<CancellationToken>()))
+            .Returns<CancellationToken>(async ct =>
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+                return new WinDivertStateSnapshot(WinDivertServiceState.Running, false, "STATE : 4 RUNNING");
+            });
+
+        var vm = CreateViewModel(inspector.Object);
+        vm.WinwsSearchAttempts = 1;
+        vm.WinwsSearchIntervalMs = 10;
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            var diagnostics = vm.HandleWinwsNotStartedAsync(cts.Token);
+
+            await Task.Delay(120);
+            await cts.CancelAsync();
+
+            await diagnostics.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.False(vm.IsRunning);
+            Assert.DoesNotContain(
+                "winws.exe не найден после запуска BAT",
+                string.Join("\n", vm.ZapretLogs),
+                StringComparison.Ordinal);
+            inspector.Verify(i => i.TryResetDriverAsync(It.IsAny<CancellationToken>()), Times.Never);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    /// <summary>
+    /// Ревью 10 (обязательное действие 3): если отмена пришла, пока идёт освобождение драйвера,
+    /// повторный запуск защиты не выполняется — иначе отменённый сценарий поднял бы winws.exe заново.
+    /// </summary>
+    [Fact]
+    public async Task Diagnostics_CancelledWhileResettingDriver_DoesNotRestartProtection()
+    {
+        var inspector = new Mock<IWinDivertStateInspector>();
+        inspector
+            .Setup(i => i.QueryAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WinDivertStateSnapshot(
+                WinDivertServiceState.Stopped,
+                MarkedForDeletion: true,
+                RawOutput: "STATE : 1 STOPPED (DELETE)"));
+        inspector
+            .Setup(i => i.TryResetDriverAsync(It.IsAny<CancellationToken>()))
+            .Returns<CancellationToken>(async ct =>
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+                return true;
+            });
+
+        var vm = CreateViewModel(inspector.Object);
+        vm.WinwsSearchAttempts = 1;
+        vm.WinwsSearchIntervalMs = 10;
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            var diagnostics = vm.HandleWinwsNotStartedAsync(cts.Token);
+
+            await Task.Delay(120);
+            await cts.CancelAsync();
+
+            await diagnostics.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.False(vm.IsRunning);
+            Assert.DoesNotContain(
+                "защита запущена повторно",
+                string.Join("\n", vm.ZapretLogs),
+                StringComparison.Ordinal);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    /// <summary>Создаёт реальный профиль в каталоге движка и выбирает его.</summary>
+    private void SelectRealProfile(MainViewModel vm)
+    {
+        var engineDir = Path.Combine(_root, "engine");
+        Directory.CreateDirectory(engineDir);
+
+        // BAT без строки запуска winws.exe: профиль поднимается совместимым путём через cmd.exe,
+        // то есть защита запускается по-настоящему, но без внешнего драйвера.
+        var profile = Path.Combine(engineDir, "test-profile.bat");
+        File.WriteAllText(profile, "@echo off\r\nexit /b 0\r\n");
+
+        vm.LoadProfiles();
+        Assert.NotNull(vm.SelectedProfile ?? vm.Profiles.FirstOrDefault());
+        vm.SelectedProfile = vm.Profiles.FirstOrDefault();
     }
 
     /// <summary>
@@ -276,7 +452,12 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
             materializer,
             httpClientFactory.Object,
             taskScheduler: taskScheduler.Object,
-            winDivertStateInspector: inspector);
+            winDivertStateInspector: inspector)
+        {
+            WinwsSearchAttempts = 2,
+            WinwsSearchIntervalMs = 10,
+            EngineDirOverride = engineDir
+        };
 
         // Ревью 8: детерминированный журнал — параллельный тест мог создать Application, и без шва
         // обновления журнала уходили бы в чужой диспетчер асинхронно.
@@ -303,6 +484,9 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
                 WinDivertServiceState.Stopped,
                 MarkedForDeletion: false,
                 RawOutput: "STATE : 1 STOPPED"));
+        inspector
+            .Setup(i => i.TryResetDriverAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(false);
 
         return inspector;
     }

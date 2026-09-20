@@ -208,15 +208,17 @@ public static class PendingFileUpdates
     /// </summary>
     private static bool TryReplaceFromStaged(string staged, string target)
     {
+        // ═══ Ревью 10: поток освобождается на ВСЕХ путях выхода (раньше при обнаружении ссылки
+        // дескриптор оставался открытым до сборки мусора). ═══
         var source = new FileStream(staged, FileMode.Open, FileAccess.Read, FileShare.Read);
-
-        // Проверка по уже открытому дескриптору: число жёстких ссылок и обычность файла.
-        if (FileLinkInspector.HasExtraHardLinks(staged) || FileLinkInspector.HasReparsePointInPath(staged))
-            return false;
 
         var temporary = target + ".replacement";
         try
         {
+            // Проверка по уже открытому дескриптору: число жёстких ссылок и обычность файла.
+            if (FileLinkInspector.HasExtraHardLinks(staged) || FileLinkInspector.HasReparsePointInPath(staged))
+                return false;
+
             // Копирование выполняется, пока исходный файл удерживается открытым.
             using (var destination = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
             {

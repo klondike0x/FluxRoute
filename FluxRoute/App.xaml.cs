@@ -35,6 +35,12 @@ public partial class App : Application
     /// </summary>
     private readonly CancellationTokenSource _lifetimeCts = new();
 
+    /// <summary>
+    /// Признак того, что аварийная последовательность завершения уже запущена: повторный OnExit
+    /// (например, после Application.Shutdown()) не должен запускать её второй раз (ревью 10).
+    /// </summary>
+    private bool _shutdownRunnerStarted;
+
     /// <summary>Фоновое восстановление DoH: при завершении ограниченно дожидаемся его остановки.</summary>
     private Task? _dohRecoveryTask;
 
@@ -293,12 +299,12 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Останавливает хост приложения и освобождает ресурсы асинхронно.
+    /// Отменяет фоновые операции приложения (восстановление DoH) и останавливает хост.
     ///
-    /// ═══ Ревью 2: вызывается ИЗ ПУТЕЙ ЗАВЕРШЕНИЯ до <c>Application.Shutdown()</c>, поэтому
-    /// синхронное ожидание (<c>GetAwaiter().GetResult()</c>) в <see cref="OnExit"/> больше не нужно —
-    /// оно запрещено правилами AGENTS (02-ASYNC). Мьютекс единственного экземпляра освобождается
-    /// последним, уже после остановки сервисов.
+    /// ═══ Ревью 10: НЕ освобождает единственный экземпляр. Порядок завершения задаёт одна
+    /// последовательность (<c>MainViewModel.ShutdownApplicationAsync</c>): остановка защиты →
+    /// TG-прокси → хост → **освобождение экземпляра последним** → закрытие приложения. Если бы хост
+    /// освобождал экземпляр здесь, новая копия могла бы стартовать до остановки <c>winws.exe</c>.
     /// ═══
     /// </summary>
     public async Task StopHostAsync()
@@ -308,21 +314,33 @@ public partial class App : Application
             return;
 
         _hostStopped = true;
-        _host = null;
 
-        // ═══ Ревью 3–4: единая последовательность «отменить фоновые операции → остановить хост →
-        // освободить единственный экземпляр». Компонент общий с аварийной веткой OnExit. ═══
-        var coordinator = new Core.Helpers.ApplicationShutdownCoordinator(
-            StopBackgroundOperationsAsync,
-            async () =>
-            {
-                Log.Information("Stopping FluxRoute application host.");
-                await host.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-            },
-            ReleaseSingleInstance,
-            ex => Log.Error(ex, "FluxRoute application host stopped with errors."));
+        try
+        {
+            await StopBackgroundOperationsAsync().ConfigureAwait(false);
 
-        await coordinator.RunAsync().ConfigureAwait(false);
+            Log.Information("Stopping FluxRoute application host.");
+            await host.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Log.Error(ex, "FluxRoute application host stopped with errors.");
+        }
+        finally
+        {
+            try { host.Dispose(); } catch { }
+            _host = null;
+        }
+    }
+
+    /// <summary>
+    /// Останавливает хост И освобождает единственный экземпляр — используется путями, которым нужно
+    /// освободить блокировку до запуска новой копии (перезапуск с правами, аварийный выход без VM).
+    /// </summary>
+    public async Task StopHostAndReleaseAsync()
+    {
+        await StopHostAsync().ConfigureAwait(false);
+        ReleaseSingleInstance();
     }
 
     /// <summary>
@@ -346,62 +364,20 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Аварийная остановка: сначала фоновые сервисы (TG-прокси с draining), затем хост.
-    /// Вызывается из <see cref="Core.Helpers.EmergencyShutdownRunner"/> на foreground-потоке.
+    /// Освобождает единственный экземпляр (вызывается последним шагом последовательности завершения).
     /// </summary>
-    private async Task RunEmergencyShutdownAsync(IHost host)
+    public static void ReleaseSingleInstanceForShutdown()
     {
-        var hook = ShutdownPreparationHook;
-        if (hook is not null)
-        {
-            try
-            {
-                await hook().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-            }
-            catch (Exception hookError) when (hookError is not OutOfMemoryException)
-            {
-                Log.Warning(hookError, "Остановка фоновых сервисов при выходе завершилась ошибкой.");
-            }
-        }
-
-        try
-        {
-            await host.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-        }
-        finally
-        {
-            try { host.Dispose(); } catch { }
-        }
+        if (Current is App app)
+            app.ReleaseSingleInstance();
     }
 
     /// <summary>
     /// Хук остановки фоновых сервисов приложения (TG WS Proxy с draining), который ставит
-    /// <c>MainViewModel</c>. Нужен аварийному пути завершения, где ViewModel недоступна (ревью 5).
+    /// <c>MainViewModel</c>. Используется аварийным путём завершения, когда ViewModel недоступна
+    /// (например, сбой до создания главного окна) — ревью 5, 10.
     /// </summary>
     internal static Func<Task>? ShutdownPreparationHook { get; set; }
-
-    /// <summary>
-    /// Создаёт координатор завершения для аварийной ветки <see cref="OnExit"/>: тот же порядок
-    /// «фоновые операции → хост → освобождение экземпляра».
-    /// </summary>
-    private Core.Helpers.ApplicationShutdownCoordinator CreateShutdownCoordinator(
-        Func<string, TimeSpan, Task> stopHostAsync,
-        Action<Exception> onError,
-        bool releaseSingleInstanceExplicitly = true) =>
-        new(
-            StopBackgroundOperationsAsync,
-            () => stopHostAsync("FluxRoute application host", TimeSpan.FromSeconds(5)),
-            releaseSingleInstanceExplicitly ? ReleaseSingleInstance : NoOpInstanceRelease,
-            onError);
-
-    /// <summary>
-    /// Заглушка освобождения единственного экземпляра для аварийного пути: блокировку освобождает
-    /// операционная система при завершении процесса — это гарантирует, что новая копия не увидит
-    /// себя единственной, пока старый процесс ещё жив (ревью 8).
-    /// </summary>
-    private static void NoOpInstanceRelease()
-    {
-    }
 
     /// <summary>
     /// Отменяет фоновые операции приложения (восстановление DoH) и ограниченно ждёт их завершения,
@@ -606,29 +582,32 @@ public partial class App : Application
     {
         try
         {
-            var host = _host;
-            if (host is not null && !_hostStopped)
+            if (_shutdownRunnerStarted)
             {
-                // ═══ Ревью 9: аварийный путь завершения. Раньше здесь был «fire-and-forget» Task.Run:
-                // процесс мог завершиться раньше, чем остановятся TG-прокси и хост, а единственный
-                // экземпляр освобождался до их остановки. Теперь остановка выполняется в foreground-потоке
+                // Последовательность завершения уже запущена (штатный путь или предыдущий вызов).
+                return;
+            }
+
+            var viewModel = MainWindow?.DataContext as MainViewModel;
+
+            if (viewModel is not null || _host is not null)
+            {
+                // ═══ Ревью 9–10: аварийный путь завершения. Остановка идёт в foreground-потоке
                 // (EmergencyShutdownRunner): UI-поток не блокируется (AGENTS 02-ASYNC), но процесс не
-                // завершится, пока сервисы не остановлены и единственный экземпляр не освобождён —
-                // причём освобождение идёт последним шагом той же последовательности. ═══
-                _hostStopped = true;   // намерение зафиксировано; _host остаётся до конца остановки
-                Log.Warning("Аварийное завершение: остановка сервисов выполняется в отдельном потоке, процесс ждёт её завершения.");
+                // завершится раньше, чем выполнена ТА ЖЕ последовательность, что и при обычном
+                // закрытии: остановка защиты → TG-прокси → хост → освобождение единственного
+                // экземпляра последним. ═══
+                _shutdownRunnerStarted = true;
+                Log.Warning("Аварийное завершение: запущена полная последовательность остановки в отдельном потоке.");
 
                 var runner = new Core.Helpers.EmergencyShutdownRunner(
-                    () => RunEmergencyShutdownAsync(host),
+                    () => viewModel is not null
+                        ? viewModel.EnsureShutdownStartedAsync()
+                        : StopHostAndReleaseAsync(),
                     ReleaseSingleInstance,
                     ex => Log.Error(ex, "Аварийное завершение приложения завершилось ошибкой."));
 
                 _ = runner.Start();
-            }
-            else if (_hostStopped)
-            {
-                // Штатный путь: хост уже остановлен, и единственный экземпляр освобождён внутри
-                // последовательности завершения (StopHostAsync).
             }
             else
             {
