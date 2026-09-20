@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using FluxRoute.AI.Services;
 using FluxRoute.Core.Services;
 using FluxRoute.Services;
@@ -50,8 +51,13 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Ревью 9 (среднее): неудачный ручной запуск (стратегия не выбрана, BAT отсутствует) не должен
+    /// восстанавливать бюджет и снимать признак «остановлено пользователем»: иначе цикл перезапусков
+    /// (issue #99) возобновлялся бы без реального запуска защиты.
+    /// </summary>
     [Fact]
-    public async Task UserStart_RestoresBudget_ForFollowingAutomaticRestarts()
+    public async Task FailedUserStart_DoesNotRestoreBudget()
     {
         var vm = CreateViewModel();
         try
@@ -59,10 +65,11 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
             for (var i = 0; i < 6; i++)
                 await vm.StartProtectionAutomaticallyForTests();
 
-            // Пользователь запускает защиту вручную — бюджет автоматических перезапусков восстанавливается.
+            // В тестовом окружении профиль не выбран: ручной запуск завершается неудачей.
             vm.StartCommand.Execute(null);
 
-            Assert.True(await vm.StartProtectionAutomaticallyForTests());
+            Assert.Contains("Стратегия не выбрана", string.Join("\n", vm.Logs), StringComparison.Ordinal);
+            Assert.False(await vm.StartProtectionAutomaticallyForTests());
         }
         finally
         {
@@ -140,16 +147,21 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
     }
 
     /// <summary>
-    /// Ревью 8 (issue #100): если winws.exe завершился до опроса (или не стартовал), пользователь должен
-    /// получить ту же диагностику, что и при мгновенном выходе, а не только «не найден».
+    /// Ревью 9 (issue #100): проверяется РЕАЛЬНЫЙ путь поиска — <c>TrackWinwsAsync</c> запускается на
+    /// процессе BAT, winws.exe не появляется, и ветка «не найден» обязана выполнить диагностику.
+    /// Удаление этого вызова делает тест падающим, поэтому проверка не сводится к helper'у.
     /// </summary>
     [Fact]
-    public async Task WinwsNotDetected_ProducesDriverDiagnostics_AndStops()
+    public async Task TrackWinws_WithoutWinws_ProducesDriverDiagnostics_AndStops()
     {
         var vm = CreateViewModel();
+        vm.WinwsSearchAttempts = 3;
+        vm.WinwsSearchIntervalMs = 10;
         try
         {
-            await vm.HandleWinwsNotStartedAsync();
+            using var bat = StartEmptyBatProcess();
+
+            await vm.TrackWinwsForTestsAsync(bat).WaitAsync(TimeSpan.FromSeconds(20));
 
             var zapretLogs = string.Join("\n", vm.ZapretLogs);
 
@@ -164,7 +176,54 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         }
     }
 
-    private MainViewModel CreateViewModel()
+    /// <summary>
+    /// Ревью 9: если трекер отменён (Stop пользователя или запуск нового сценария) до того, как
+    /// winws.exe найден, диагностика НЕ выполняется: иначе отменённый трекер мог бы сбросить общий
+    /// драйвер WinDivert под уже работающим новым экземпляром защиты.
+    /// </summary>
+    [Fact]
+    public async Task TrackWinws_CancelledDuringSearch_DoesNotRunDiagnostics()
+    {
+        var inspector = CreateWinDivertInspectorMock();
+        var vm = CreateViewModel(inspector.Object);
+        vm.WinwsSearchAttempts = 50;
+        vm.WinwsSearchIntervalMs = 20;
+        try
+        {
+            using var bat = StartEmptyBatProcess();
+
+            var tracking = vm.TrackWinwsForTestsAsync(bat);
+            vm.CancelWinwsTrackingForTests();   // эквивалент нажатия Stop во время поиска
+
+            await tracking.WaitAsync(TimeSpan.FromSeconds(20));
+
+            Assert.DoesNotContain(
+                "winws.exe не найден после запуска BAT",
+                string.Join("\n", vm.ZapretLogs),
+                StringComparison.Ordinal);
+
+            // Самое важное: драйвер не сбрасывался под возможной новой защитой.
+            inspector.Verify(i => i.TryResetDriverAsync(), Times.Never);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    /// <summary>
+    /// Запускает процесс BAT, который сразу завершается: winws.exe взят не будет.
+    /// </summary>
+    private static Process StartEmptyBatProcess()
+    {
+        var script = Path.Combine(Path.GetTempPath(), $"fluxroute-empty-{Guid.NewGuid():N}.bat");
+        File.WriteAllText(script, "@echo off\r\nexit /b 0\r\n");
+        return Process.Start(new ProcessStartInfo(script) { UseShellExecute = false, CreateNoWindow = true })!;
+    }
+
+    private MainViewModel CreateViewModel() => CreateViewModel(CreateWinDivertInspectorMock().Object);
+
+    private MainViewModel CreateViewModel(IWinDivertStateInspector inspector)
     {
         var engineDir = Path.Combine(_root, "engine");
         if (Directory.Exists(engineDir))
@@ -217,7 +276,7 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
             materializer,
             httpClientFactory.Object,
             taskScheduler: taskScheduler.Object,
-            winDivertStateInspector: CreateWinDivertInspector());
+            winDivertStateInspector: inspector);
 
         // Ревью 8: детерминированный журнал — параллельный тест мог создать Application, и без шва
         // обновления журнала уходили бы в чужой диспетчер асинхронно.
@@ -235,7 +294,7 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
     /// достаточно: совет не требует повтора запуска, поэтому тест проверяет именно диагностику
     /// (вариант с повтором закрыт тестами <c>WinDivertPreflightPolicy</c>).
     /// </summary>
-    private static IWinDivertStateInspector CreateWinDivertInspector()
+    private static Mock<IWinDivertStateInspector> CreateWinDivertInspectorMock()
     {
         var inspector = new Mock<IWinDivertStateInspector>();
         inspector
@@ -245,7 +304,7 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
                 MarkedForDeletion: false,
                 RawOutput: "STATE : 1 STOPPED"));
 
-        return inspector.Object;
+        return inspector;
     }
 
     public void Dispose()

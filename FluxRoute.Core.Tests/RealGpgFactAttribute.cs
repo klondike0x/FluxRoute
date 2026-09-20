@@ -80,6 +80,8 @@ public sealed class RealGpgFactAttribute : FactAttribute
             if (probe is null)
                 return $"не удалось запустить gpg ({gpgPath}); для обязательной проверки задайте {RequireEnvironmentVariable}=1.";
 
+            // Синхронное ожидание здесь осознанное: атрибут решает «пропустить/выполнять» ДО старта
+            // теста, поэтому async-контекста нет. Ожидание ограничено по времени (ревью 9).
             var exited = probe.WaitForExit(30_000);
             if (!exited)
             {

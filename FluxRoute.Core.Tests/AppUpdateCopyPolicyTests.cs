@@ -73,7 +73,7 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
     }
 
     [Fact]
-    public void Upgrade_PreservesEngineAndMods_AndUpdatesApplicationFiles()
+    public async Task Upgrade_PreservesEngineAndMods_AndUpdatesApplicationFiles()
     {
         var installed = Path.Combine(_root, "installed");
         var package = Path.Combine(_root, "package");
@@ -98,7 +98,7 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
         File.WriteAllText(Path.Combine(package, "ru", "FluxRoute.resources.dll"), "ru-resources");
 
         // Основной сценарий обновления: применяем пакет к пользовательской установке.
-        RunRobocopy(package, installed);
+        await RunRobocopyAsync(package, installed);
 
         Assert.Equal("user-driver-2.2", File.ReadAllText(Path.Combine(installed, "engine", "bin", "WinDivert64.sys")));
         Assert.Equal("user-engine", File.ReadAllText(Path.Combine(installed, "engine", "version.txt")));
@@ -112,11 +112,11 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
         // ═══ Ревью 4–6: случай «одинаковый размер и одинаковое время изменения» проверяем в отдельном
         // маленьком каталоге и с обязательным подтверждением, что robocopy реально скопировал файл
         // (код возврата 1..7), а не пропустил его. ═══
-        AssertSameSizeSameTimestampFileIsCopied();
+        await AssertSameSizeSameTimestampFileIsCopiedAsync();
     }
 
     [Fact]
-    public void Upgrade_KeepsWinDivertDriver_WhenDriverIsLoadedByAnotherProcess()
+    public async Task Upgrade_KeepsWinDivertDriver_WhenDriverIsLoadedByAnotherProcess()
     {
         // Имитация занятого драйвера: файл открыт без общего доступа на чтение/запись.
         var installed = Path.Combine(_root, "locked");
@@ -130,7 +130,7 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
 
         using (File.Open(installedDriver, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            RunRobocopy(package, installed);
+            await RunRobocopyAsync(package, installed);
         }
 
         Assert.Equal("loaded-driver", File.ReadAllText(installedDriver));
@@ -156,7 +156,7 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
     /// изменения файлов пакета, поэтому robocopy обязан скопировать файл. Каталоги отдельные,
     /// код возврата проверяется явно — 0 означал бы «нечего копировать» (ревью 6).
     /// </summary>
-    private void AssertSameSizeSameTimestampFileIsCopied()
+    private async Task AssertSameSizeSameTimestampFileIsCopiedAsync()
     {
         var source = Path.Combine(_root, "is-source");
         var target = Path.Combine(_root, "is-target");
@@ -184,7 +184,7 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
         // содержимое). Повторы нужны только против разовых блокировок файла антивирусом. ═══
         for (var attempt = 1; attempt <= 5 && !copied; attempt++)
         {
-            exitCode = RunRobocopyWithExitCode(source, target);
+            exitCode = await RunRobocopyWithExitCodeAsync(source, target);
             copied = AppUpdateCopyPolicy.IsCopySuccessful(exitCode)
                 && exitCode != 0
                 && File.ReadAllText(targetFile) == "new-resources";
@@ -213,7 +213,7 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
         Assert.Contains("-Recurse", command, StringComparison.Ordinal);
     }
 
-    private static int RunRobocopyWithExitCode(string source, string target)
+    private static async Task<int> RunRobocopyWithExitCodeAsync(string source, string target)
     {
         var startInfo = new ProcessStartInfo("robocopy")
         {
@@ -228,11 +228,11 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
 
         using var process = Process.Start(startInfo);
         Assert.NotNull(process);
-        process!.WaitForExit(30_000);
+        await process!.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
         return process.ExitCode;
     }
 
-    private static void RunRobocopy(string source, string target)
+    private static async Task RunRobocopyAsync(string source, string target)
     {
         var arguments = AppUpdateCopyPolicy.BuildRobocopyArguments(source, target);
         var startInfo = new ProcessStartInfo("robocopy")
@@ -248,7 +248,7 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
 
         using var process = Process.Start(startInfo);
         Assert.NotNull(process);
-        process!.WaitForExit(30_000);
+        await process!.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
 
         Assert.True(
             AppUpdateCopyPolicy.IsCopySuccessful(process.ExitCode),

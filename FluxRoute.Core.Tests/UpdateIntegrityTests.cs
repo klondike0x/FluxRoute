@@ -199,7 +199,7 @@ public sealed class FlowsealEnginePinningTests
     [InlineData(true, false, 0)]
     [InlineData(false, false, 1)]
     [InlineData(false, true, 1)]
-    public void VerifyOnlyMode_EnforcesPinnedHash(bool matchingHash, bool unpinned, int expectedExitCode)
+    public async Task VerifyOnlyMode_EnforcesPinnedHash(bool matchingHash, bool unpinned, int expectedExitCode)
     {
         var shell = FindPowerShell();
         Assert.NotNull(shell);
@@ -225,7 +225,7 @@ public sealed class FlowsealEnginePinningTests
                 arguments.Add(matchingHash ? actualHash : new string('0', 64));
             }
 
-            var exitCode = RunProcess(shell!, arguments);
+            var exitCode = await RunProcessAsync(shell!, arguments);
             Assert.Equal(expectedExitCode, exitCode);
         }
         finally
@@ -269,7 +269,7 @@ public sealed class FlowsealEnginePinningTests
         return null;
     }
 
-    private static int RunProcess(string fileName, IReadOnlyList<string> arguments)
+    private static async Task<int> RunProcessAsync(string fileName, IReadOnlyList<string> arguments)
     {
         var startInfo = new ProcessStartInfo(fileName)
         {
@@ -284,7 +284,7 @@ public sealed class FlowsealEnginePinningTests
 
         using var process = Process.Start(startInfo);
         Assert.NotNull(process);
-        Assert.True(process!.WaitForExit(30_000), "Проверка фиксации движка не завершилась вовремя.");
+        await process!.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
         return process.ExitCode;
     }
 

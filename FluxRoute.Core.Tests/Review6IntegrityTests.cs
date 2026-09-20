@@ -137,6 +137,8 @@ public sealed class RequireFileLinksFactAttribute : FactAttribute
             if (process is null)
                 return $"не удалось запустить cmd.exe для проверки junction; для обязательной проверки задайте {RequireEnvironmentVariable}=1.";
 
+            // Синхронное ожидание осознанное: пробу вызывает атрибут (REQUIRE_FILE_LINK_TESTS) до
+            // старта теста, то есть вне async-контекста. Ожидание ограничено по времени (ревью 9).
             process.WaitForExit(10_000);
             if (process.ExitCode != 0 || !Directory.Exists(junction))
                 return $"окружение не позволяет создать junction; для обязательной проверки задайте {RequireEnvironmentVariable}=1.";
@@ -195,14 +197,14 @@ public sealed class FileLinkHardeningTests : IDisposable
     }
 
     [RequireFileLinksFact]
-    public void JunctionInsideEngine_MakesPathUnsafe()
+    public async Task JunctionInsideEngine_MakesPathUnsafe()
     {
         var outside = Path.Combine(_root, "outside");
         Directory.CreateDirectory(outside);
         File.WriteAllText(Path.Combine(outside, "evil.exe"), "evil");
 
         var junction = Path.Combine(_engine, "link");
-        Assert.True(CreateJunction(junction, outside), "окружение не позволило создать junction — тест должен быть пропущен (см. RequireFileLinksFactAttribute)");
+        Assert.True(await CreateJunctionAsync(junction, outside), "окружение не позволило создать junction — тест должен быть пропущен (см. RequireFileLinksFactAttribute)");
 
         Assert.True(PendingFileUpdates.IsSafeRelativePath(_engine, "link/evil.exe") == false);
         Assert.True(FileLinkInspector.HasReparsePointInPath(junction));
@@ -222,19 +224,19 @@ public sealed class FileLinkHardeningTests : IDisposable
     }
 
     [RequireFileLinksFact]
-    public void EngineDirectoryThatIsItselfAJunction_IsRejected()
+    public async Task EngineDirectoryThatIsItselfAJunction_IsRejected()
     {
         var realEngine = Path.Combine(_root, "real-engine");
         Directory.CreateDirectory(Path.Combine(realEngine, "bin"));
         File.WriteAllText(Path.Combine(realEngine, "bin", "winws.exe"), "binary");
 
         var junctionEngine = Path.Combine(_root, "engine-junction");
-        Assert.True(CreateJunction(junctionEngine, realEngine), "окружение не позволило создать junction — тест должен быть пропущен (см. RequireFileLinksFactAttribute)");
+        Assert.True(await CreateJunctionAsync(junctionEngine, realEngine), "окружение не позволило создать junction — тест должен быть пропущен (см. RequireFileLinksFactAttribute)");
 
         Assert.False(PendingFileUpdates.IsSafeRelativePath(junctionEngine, "bin/winws.exe"));
     }
 
-    private static bool CreateJunction(string linkPath, string targetPath)
+    private static async Task<bool> CreateJunctionAsync(string linkPath, string targetPath)
     {
         try
         {
@@ -250,7 +252,7 @@ public sealed class FileLinkHardeningTests : IDisposable
             if (process is null)
                 return false;
 
-            process.WaitForExit(5000);
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
             return process.ExitCode == 0 && Directory.Exists(linkPath);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)

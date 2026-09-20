@@ -169,7 +169,7 @@ public sealed class ApplicationShutdownCoordinatorTests
         finally
         {
             File.WriteAllText(stopFlag, "stop");
-            holder!.WaitForExit(5000);
+            await holder!.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
             holder.Dispose();
             TryDelete(stopFlag);
             TryDelete(lockPath);
