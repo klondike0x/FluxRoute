@@ -148,6 +148,7 @@ public partial class MainViewModel : ObservableObject
     [
         ("остановка поиска winws.exe", StopWinwsTrackingAsync),
         ("остановка защиты", KillOwnedProtectionProcessesAsync),
+        ("остановка zapret2", StopZapret2ForShutdownAsync),
         ("draining TG-прокси", StopTgProxyOnExitAsync),
         ("остановка хоста", App.PrepareShutdownAsync),
         ("ожидание завершения процессов движка", AwaitPendingExitWaitsAsync)

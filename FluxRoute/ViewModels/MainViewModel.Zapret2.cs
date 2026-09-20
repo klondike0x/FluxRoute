@@ -97,6 +97,31 @@ public partial class MainViewModel
         await RefreshZapret2StatusAsync().ConfigureAwait(true);
     }
 
+    /// <summary>
+    /// Останавливает zapret2 (winws2) при завершении приложения — шаг production-последовательности
+    /// (ревью 14). Убирает флаг «остановлено пользователем»: приложение завершается, а не пользователь
+    /// отключает защиту вручную.
+    /// </summary>
+    internal async Task StopZapret2ForShutdownAsync()
+    {
+        if (_zapret2StatusService is null)
+            return;
+
+        var snapshot = _zapret2StatusService.Current;
+        if (!snapshot.Winws2Running && !IsZapret2Selected)
+            return;
+
+        try
+        {
+            var result = await _zapret2StatusService.StopAsync(CancellationToken.None).ConfigureAwait(true);
+            AddZapret2Log(result.Message);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AddZapret2Log($"⚠️ Ошибка остановки zapret2 при выходе: {ex.Message}");
+        }
+    }
+
     private async Task StopZapret2Async()
     {
         if (_zapret2StatusService is null)

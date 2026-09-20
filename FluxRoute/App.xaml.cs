@@ -652,7 +652,10 @@ public partial class App : Application
                 {
                     // ═══ Ревью 13: production-путь тоже эскалирует — при зависшей остановке свои
                     // процессы защиты принудительно завершаются, а не только пишется предупреждение. ═══
-                    ForceStop = () => viewModel?.ForceStopProtectionForEmergencyExit()
+                    ForceStop = () => viewModel?.ForceStopProtectionForEmergencyExit(),
+
+                    // Ревью 14: аварийный путь тоже не освобождает блокировку при живых своих процессах.
+                    ReleasePrecondition = () => viewModel is null || !viewModel.HasOwnedProtectionProcesses
                 };
 
                 _ = runner.Start();

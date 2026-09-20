@@ -525,6 +525,7 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
                 [
                     "остановка поиска winws.exe",
                     "остановка защиты",
+                    "остановка zapret2",
                     "draining TG-прокси",
                     "остановка хоста",
                     "ожидание завершения процессов движка"
@@ -535,6 +536,73 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         {
             vm.Cleanup();
         }
+    }
+
+    /// <summary>
+    /// Ревью 14 (обязательное действие 7): РЕАЛЬНЫЙ прямой запуск через `StartWinwsDirect`. Профиль
+    /// запускает `winws.exe` из каталога движка (копия cmd.exe), который сразу завершается, поэтому
+    /// прямой трекер обязан выполнить разбор раннего выхода. До исправления опубликованный токен
+    /// отменялся сразу после создания и диагностика не выполнялась вовсе — тест это ловит.
+    /// </summary>
+    [Fact]
+    public async Task DirectLaunch_EarlyExit_RunsDiagnostics()
+    {
+        var inspector = CreateWinDivertInspectorMock();
+        var vm = CreateViewModel(inspector.Object);
+        vm.WinwsSearchAttempts = 1;
+        vm.WinwsSearchIntervalMs = 10;
+        try
+        {
+            var engineDir = Path.Combine(_root, "engine");
+            CreateDirectExitProfile(vm, engineDir);
+
+            Assert.True(await vm.StartProtectionAutomaticallyForTests());
+
+            var diagnosticsShown = false;
+            var deadline = DateTime.UtcNow.AddSeconds(20);
+            while (DateTime.UtcNow < deadline && !diagnosticsShown)
+            {
+                diagnosticsShown = string.Join("\n", vm.ZapretLogs)
+                    .Contains("Служба драйвера WinDivert", StringComparison.Ordinal);
+
+                if (!diagnosticsShown)
+                    await Task.Delay(100);
+            }
+
+            Assert.True(diagnosticsShown, "разбор раннего выхода прямого запуска не выполнился");
+
+            // Состояние драйвера читалось живым токеном этого запуска.
+            inspector.Verify(i => i.QueryAsync(It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    /// <summary>
+    /// Профиль с прямой строкой запуска `winws.exe`: движок — копия cmd.exe, которая сразу выходит
+    /// (`/c exit`), поэтому срабатывает ветка раннего выхода.
+    /// </summary>
+    private void CreateDirectExitProfile(MainViewModel vm, string engineDir)
+    {
+        var binDir = Path.Combine(engineDir, "bin");
+        Directory.CreateDirectory(binDir);
+
+        File.Copy(
+            Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            Path.Combine(binDir, "winws.exe"),
+            overwrite: true);
+
+        var profile = Path.Combine(engineDir, "direct-exit.bat");
+        File.WriteAllText(
+            profile,
+            "@echo off\r\n\"%~dp0bin\\winws.exe\" /c exit\r\n");
+
+        vm.LoadProfiles();
+        vm.SelectedProfile = vm.Profiles.FirstOrDefault(p =>
+            string.Equals(p.FileName, "direct-exit.bat", StringComparison.OrdinalIgnoreCase));
+        Assert.NotNull(vm.SelectedProfile);
     }
 
     /// <summary>Создаёт реальный профиль в каталоге движка и выбирает его.</summary>

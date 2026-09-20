@@ -651,18 +651,34 @@ public partial class MainViewModel
             return;
         }
 
+        var restartGeneration = _protectionLifecycle.Generation;
         StopProtection(userInitiated: false);
 
         // ═══ Ревью 13: перед новым запуском дожидаемся завершения остановленного движка, иначе
         // старый процесс мог ещё держать WinDivert, когда поднимается новый. ═══
-        _ = RestartAfterStopAsync();
+        _ = RestartAfterStopAsync(restartGeneration);
     }
 
-    /// <summary>Дожидается остановки защиты и только затем запускает её заново.</summary>
-    private async Task RestartAfterStopAsync()
+    /// <summary>
+    /// Дожидается остановки защиты и запускает её заново ЧЕРЕЗ ЗАЩИЩЁННЫЙ путь: проверяются поколение
+    /// (Stop пользователя или завершение приложения отменяют отложенный запуск), признак «остановлено
+    /// пользователем» и предохранитель — ревью 14.
+    /// </summary>
+    private async Task RestartAfterStopAsync(long restartGeneration)
     {
         await AwaitPendingExitWaitsAsync().ConfigureAwait(true);
-        StartProtection(userInitiated: false);
+
+        if (restartGeneration != _protectionLifecycle.Generation)
+        {
+            Debug.WriteLine("Отложенный перезапуск защиты отменён: состояние изменилось (Stop пользователя или завершение).");
+            return;
+        }
+
+        await StartProtectionAutomaticallyAsync(
+            restartGeneration,
+            ProtectionRestartKind.Interactive,
+            "перезапуск после смены профиля",
+            useLimiter: true).ConfigureAwait(true);
     }
 
     private void StartWinwsDirect(WinwsLaunchPlan plan)
@@ -691,7 +707,7 @@ public partial class MainViewModel
 
         // ═══ Ревью 13: задача прямого трекера сохраняется так же, как BAT-трекера, и ожидается при
         // завершении приложения — иначе прямой трекер мог продолжить recovery после Stop. ═══
-        _winwsTrackerTask = TrackDirectWinwsAsync(winws);
+        TrackWinwsTask(TrackDirectWinwsAsync(winws));
 
         RefreshDiagnostics();
         UpdateRuntimeInfo();
@@ -744,7 +760,7 @@ public partial class MainViewModel
 
         // ═══ Ревью 11: задача трекера сохраняется — при завершении приложения её отменяют и ждут,
         // чтобы поиск не продолжил работу (и не сбросил драйвер) после остановки защиты. ═══
-        _winwsTrackerTask = TrackWinwsAsync(cmdProcess);
+        TrackWinwsTask(TrackWinwsAsync(cmdProcess));
 
         RefreshDiagnostics();
         UpdateRuntimeInfo();
@@ -753,13 +769,9 @@ public partial class MainViewModel
 
     private async Task TrackDirectWinwsAsync(Process winws)
     {
-        // ═══ Ревью 13: у прямого трекера собственный токен, который он и передаёт в recovery —
-        // обращений к общему изменяемому полю нет. Новый запуск отменяет CTS этого трекера, поэтому
-        // его локальный токен навсегда остаётся отменённым. ═══
-        _hideWindowsCts?.Cancel();
-        _hideWindowsCts = new CancellationTokenSource();
-        var trackerToken = _hideWindowsCts.Token;
-        _launchDiagnosticToken = trackerToken;
+        // ═══ Ревью 13–14: у прямого трекера собственный токен, который он передаёт в recovery. CTS
+        // создаётся РОВНО ОДИН раз (раньше повторное создание отменяло уже опубликованный токен, и
+        // разбор раннего выхода завершался, не начавшись), а общее изменяемое поле не используется. ═══
         _hideWindowsCts?.Cancel();
         _hideWindowsCts = new CancellationTokenSource();
         var ct = _hideWindowsCts.Token;
@@ -824,10 +836,9 @@ public partial class MainViewModel
             // драйвер WinDivert, и без разбора пользователь видел только «Завершён».
             if (directReport.IsEarlyExit)
             {
-                // ═══ Ревью 11–12: разбор получает токен КОНКРЕТНОГО запуска (сохранённый трекером), а не
-                // текущий общий CTS: иначе после нового запуска старый сценарий получил бы уже новый,
-                // не отменённый токен и мог сбросить драйвер или поднять защиту повторно. ═══
-                await HandleImmediateWinwsExitAsync(allowDriverRetry: true, ct: _launchDiagnosticToken).ConfigureAwait(false);
+                // ═══ Ревью 11–14: разбор получает ЛОКАЛЬНЫЙ токен этого трекера; новый запуск отменяет
+                // его, поэтому отменённый сценарий не сбрасывает драйвер и не поднимает защиту заново. ═══
+                await HandleImmediateWinwsExitAsync(allowDriverRetry: true, ct: ct).ConfigureAwait(false);
             }
         }
     }
@@ -1071,14 +1082,26 @@ public partial class MainViewModel
     /// </summary>
     private CancellationToken _launchDiagnosticToken = CancellationToken.None;
 
+    /// <summary>Синхронизация доступа к списку задач трекеров.</summary>
+    private readonly object _winwsTrackerSync = new();
+
     /// <summary>Запланированные фоновые ожидания завершения своих процессов (ревью 11).</summary>
     private readonly System.Collections.Concurrent.ConcurrentBag<Task> _pendingExitWaits = new();
 
     /// <summary>
-    /// Задача отслеживания winws.exe (и BAT-запуск, и прямой запуск): хранится, чтобы при завершении
-    /// приложения её можно было отменить и дождаться (ревью 11–12).
+    /// Задачи отслеживания winws.exe (прямой запуск и BAT). Хранятся все: следующий запуск может
+    /// перезаписать одну ссылку, но при завершении приложения дожидаемся КАЖДОЙ задачи (ревью 11–14).
     /// </summary>
-    private Task? _winwsTrackerTask;
+    private readonly List<Task> _winwsTrackerTasks = [];
+
+    private void TrackWinwsTask(Task trackerTask)
+    {
+        lock (_winwsTrackerSync)
+        {
+            _winwsTrackerTasks.RemoveAll(task => task.IsCompleted);
+            _winwsTrackerTasks.Add(trackerTask);
+        }
+    }
 
     /// <summary>
     /// Планирует фоновое ожидание завершения процесса по PID: сам процесс открывается ВНУТРИ задачи,
@@ -1114,13 +1137,16 @@ public partial class MainViewModel
             // Трекер уже завершён.
         }
 
-        var tracker = _winwsTrackerTask;
-        if (tracker is null)
+        Task[] trackers;
+        lock (_winwsTrackerSync)
+            trackers = _winwsTrackerTasks.ToArray();
+
+        if (trackers.Length == 0)
             return;
 
         try
         {
-            await tracker.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(true);
+            await Task.WhenAll(trackers).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(true);
         }
         catch (OperationCanceledException)
         {
@@ -1362,7 +1388,8 @@ public partial class MainViewModel
             // раннего выхода, что и прямой: состояние драйвера WinDivert и понятное объяснение.
             if (batReport.IsEarlyExit)
             {
-                await HandleImmediateWinwsExitAsync(allowDriverRetry: false, ct: _launchDiagnosticToken).ConfigureAwait(false);
+                // Локальный токен этого трекера, а не общее изменяемое поле (ревью 14).
+                await HandleImmediateWinwsExitAsync(allowDriverRetry: false, ct: ct).ConfigureAwait(false);
             }
         }
     }

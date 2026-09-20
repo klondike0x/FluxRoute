@@ -58,6 +58,13 @@ public sealed class EmergencyShutdownRunner
     /// </summary>
     public Action? ForceStop { get; init; }
 
+    /// <summary>
+    /// Условие освобождения единственного экземпляра: пока оно не выполнено (свои процессы защиты
+    /// живы), блокировка не снимается — её снимет ОС при завершении процесса (ревью 14). Не задано —
+    /// освобождение выполняется как раньше.
+    /// </summary>
+    public Func<bool>? ReleasePrecondition { get; init; }
+
     public Thread Start()
     {
         var thread = new Thread(RunCore)
@@ -77,6 +84,19 @@ public sealed class EmergencyShutdownRunner
     /// возможность дождаться (например, завершение сеанса).
     /// </summary>
     public void Run() => RunCore();
+
+    private bool SafePrecondition()
+    {
+        try
+        {
+            return ReleasePrecondition!();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _onError?.Invoke(ex);
+            return false;   // при ошибке проверки блокировку не снимаем — безопаснее оставить её ОС
+        }
+    }
 
     private void RunCore()
     {
@@ -133,7 +153,17 @@ public sealed class EmergencyShutdownRunner
 
         try
         {
-            _releaseSingleInstance();
+            // ═══ Ревью 14: если предусловие не выполнено (свои процессы защиты ещё живы), блокировка
+            // НЕ снимается — новая копия не должна стартовать при работающем старом движке. ═══
+            if (ReleasePrecondition is null || SafePrecondition())
+            {
+                _releaseSingleInstance();
+            }
+            else
+            {
+                _onError?.Invoke(new InvalidOperationException(
+                    "Единственный экземпляр не освобождён: свои процессы защиты ещё не остановлены."));
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
