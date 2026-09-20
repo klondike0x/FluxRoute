@@ -1074,6 +1074,8 @@ public partial class MainViewModel
             {
                 using var p = Process.GetProcessById((int)pid);
                 p.Kill(entireProcessTree: true);
+                // Ограниченное ожидание уже убитого процесса (а не блокирующее чтение вывода живого):
+                // нужно, чтобы файлы движка освободились до возврата из остановки (AGENTS 02-ASYNC).
                 p.WaitForExit(1500);
                 killed++;
             }

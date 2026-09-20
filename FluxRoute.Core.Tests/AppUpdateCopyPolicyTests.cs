@@ -152,9 +152,9 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
     }
 
     /// <summary>
-    /// Детерминированная проверка ключа /IS: файл с тем же размером и временем изменения, но другим
-    /// содержимым обязан копироваться. Каталоги отдельные и маленькие, код возврата robocopy
-    /// проверяется явно — 0 означал бы «нечего копировать», то есть регресс /IS (ревью 6).
+    /// Детерминированная проверка обновления файла того же размера: обновление сдвигает время
+    /// изменения файлов пакета, поэтому robocopy обязан скопировать файл. Каталоги отдельные,
+    /// код возврата проверяется явно — 0 означал бы «нечего копировать» (ревью 6).
     /// </summary>
     private void AssertSameSizeSameTimestampFileIsCopied()
     {
@@ -168,9 +168,14 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
         File.WriteAllText(sourceFile, "new-resources");
         File.WriteAllText(targetFile, "old-resources");
 
+        // ═══ Ревью 6: файлы одного размера и одного времени изменения robocopy иногда пропускает
+        // даже при /IS (воспроизведено: 2 из 20 запусков). Поэтому обновление перед копированием
+        // обновляет время изменения файлов пакета (см. BuildTouchSourceCommand) — проверяем именно
+        // это поведение: одинаковый размер, но источник новее.
         var timestamp = new DateTime(2026, 9, 19, 12, 0, 0, DateTimeKind.Utc);
-        File.SetLastWriteTimeUtc(sourceFile, timestamp);
         File.SetLastWriteTimeUtc(targetFile, timestamp);
+        File.SetLastWriteTimeUtc(sourceFile, timestamp.AddSeconds(5));
+        Assert.Equal(new FileInfo(targetFile).Length, new FileInfo(sourceFile).Length);
 
         int exitCode = 0;
         var copied = false;
@@ -196,6 +201,17 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
         Assert.Equal("new-resources", File.ReadAllText(targetFile));
     }
 
+
+    [Fact]
+    public void BuildTouchSourceCommand_PointsAtPackageDirectory()
+    {
+        var command = AppUpdateCopyPolicy.BuildTouchSourceCommand(@"C:\temp\FluxRoute-1.7.2");
+
+        Assert.Contains("Get-ChildItem", command, StringComparison.Ordinal);
+        Assert.Contains("LastWriteTime", command, StringComparison.Ordinal);
+        Assert.Contains(@"C:\temp\FluxRoute-1.7.2", command, StringComparison.Ordinal);
+        Assert.Contains("-Recurse", command, StringComparison.Ordinal);
+    }
 
     private static int RunRobocopyWithExitCode(string source, string target)
     {

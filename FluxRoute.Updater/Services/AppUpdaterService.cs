@@ -723,6 +723,8 @@ public class AppUpdaterService : IAppUpdaterService
             // чтобы portable и installer исключали один и тот же набор (engine/ и mods/).
             var robocopyArguments = FluxRoute.Core.Services.AppUpdateCopyPolicy
                 .BuildRobocopyCommand(extractedSourceDir, exeDir);
+            var touchSourceCommand = FluxRoute.Core.Services.AppUpdateCopyPolicy
+                .BuildTouchSourceCommand(extractedSourceDir);
 
             var bat = $"""
                 @echo off
@@ -756,6 +758,8 @@ public class AppUpdaterService : IAppUpdaterService
                 start "" cmd /c "echo [FluxRoute Updater] Обновление не установлено: свои процессы движка не остановились. Запущена прежняя версия. & timeout /t 25 /nobreak > nul"
                 exit /b 1
                 :engines_stopped_after_update
+                echo [FluxRoute Updater] Обновляем время изменения файлов пакета (чтобы robocopy не пропустил их)...
+                {touchSourceCommand}
                 echo [FluxRoute Updater] Устанавливаем v{update.Version}...
                 rem ═══ v1.7.2 (issue #100): engine/ и mods/ не перезаписываем. Движок Flowseal
                 rem обновляется отдельно, а подмена engine\bin\WinDivert64.sys у ещё загруженного

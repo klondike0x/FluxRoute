@@ -170,26 +170,8 @@ public sealed partial class ServiceViewModel : ObservableObject
         // Zapret service
         try
         {
-            using var sc = new Process
-            {
-                StartInfo = new ProcessStartInfo("sc", "query zapret")
-                {
-                    CreateNoWindow = true, UseShellExecute = false,
-                    RedirectStandardOutput = true
-                }
-            };
-            sc.Start();
-            // ═══ Ревью 5: ожидание с таймаутом, затем чтение закрытого потока (без блокирующего чтения). ═══
-            var exited = sc.WaitForExit(3000);
-            var output = exited ? sc.StandardOutput.ReadToEnd() : string.Empty;
-            if (output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
-                ZapretServiceStatus = "✅ Запущена";
-            else if (output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase))
-                ZapretServiceStatus = "⏹ Остановлена";
-            else if (output.Contains("STOP_PENDING", StringComparison.OrdinalIgnoreCase))
-                ZapretServiceStatus = "⚠️ Останавливается...";
-            else
-                ZapretServiceStatus = "❌ Не установлена";
+            // ═══ Ревью 6: опрос службы идёт асинхронно (без блокирующего WaitForExit на UI-потоке). ═══
+            RefreshZapretServiceStatus();
         }
         catch
         {
@@ -444,6 +426,55 @@ public sealed partial class ServiceViewModel : ObservableObject
         {
             AddLog($"❌ Ошибка: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Асинхронный опрос службы zapret: ограниченное ожидание завершения sc.exe и чтение уже
+    /// закрытого потока — UI-поток не блокируется (AGENTS 02-ASYNC, ревью 6).
+    /// </summary>
+    private void RefreshZapretServiceStatus() => _ = RefreshZapretServiceStatusAsync();
+
+    private async Task RefreshZapretServiceStatusAsync()
+    {
+        string output = string.Empty;
+
+        try
+        {
+            using var sc = new Process
+            {
+                StartInfo = new ProcessStartInfo("sc", "query zapret")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true
+                }
+            };
+            sc.Start();
+
+            try
+            {
+                await sc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(true);
+            }
+            catch (TimeoutException)
+            {
+                try { sc.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            }
+
+            output = sc.StandardOutput.ReadToEnd();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AddLog($"⚠ Не удалось получить состояние службы zapret: {ex.Message}");
+        }
+
+        if (output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
+            ZapretServiceStatus = "✅ Запущена";
+        else if (output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase))
+            ZapretServiceStatus = "⏹ Остановлена";
+        else if (output.Contains("STOP_PENDING", StringComparison.OrdinalIgnoreCase))
+            ZapretServiceStatus = "⚠️ Останавливается...";
+        else
+            ZapretServiceStatus = "❌ Не установлена";
     }
 
     [RelayCommand]

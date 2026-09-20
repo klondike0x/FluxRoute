@@ -69,6 +69,24 @@ public static class AppUpdateCopyPolicy
     }
 
     /// <summary>
+    /// Команда, обновляющая время изменения всех файлов пакета перед копированием.
+    ///
+    /// ═══ Ревью 6: robocopy иногда пропускает файл с тем же размером и тем же временем изменения
+    /// даже при /IS (проверено воспроизведением: 2 из 20 запусков). Чтобы обновление файлов
+    /// приложения было предсказуемым, перед robocopy время изменения файлов пакета сдвигается на
+    /// текущее — тогда источник гарантированно новее установленных файлов. ═══
+    /// </summary>
+    public static string BuildTouchSourceCommand(string sourceDirectory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceDirectory);
+        var escaped = Path.TrimEndingDirectorySeparator(Path.GetFullPath(sourceDirectory)).Replace("'", "''");
+
+        return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-ChildItem -LiteralPath '"
+            + escaped
+            + "' -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.LastWriteTime = Get-Date }\"";
+    }
+
+    /// <summary>
     /// Успешен ли код возврата robocopy. У robocopy 0..7 — успешные исходы (в том числе
     /// «файлы скопированы с заменами»), 8 и выше — ошибка.
     /// </summary>

@@ -114,32 +114,6 @@ public static class UpdateElevationPolicy
     public static bool IsEngineProcessRunning(string engineDirectory) =>
         OwnedProcessPolicy.AnyOwnedRunning(engineDirectory);
 
-    private static bool IsEngineProcessRunningByName()
-    {
-        foreach (var name in EngineProcessNames)
-        {
-            try
-            {
-                var processes = Process.GetProcessesByName(name);
-                try
-                {
-                    if (processes.Length > 0)
-                        return true;
-                }
-                finally
-                {
-                    foreach (var process in processes)
-                        process.Dispose();
-                }
-            }
-            catch
-            {
-                // Нет доступа к списку процессов — не повод срывать обновление.
-            }
-        }
-
-        return false;
-    }
 
     /// <summary>
     /// Загружена ли служба драйвера WinDivert. Состояние спрашиваем у SCM: процесса у kernel-драйвера
