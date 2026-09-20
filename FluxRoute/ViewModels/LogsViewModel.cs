@@ -57,6 +57,7 @@ public sealed partial class LogsViewModel : ObservableObject
         "Приложение",
         "Оркестратор",
         "ИИ",
+        "Zapret",
         "TG Proxy",
         "Обновления",
         "Сервис",
@@ -238,14 +239,23 @@ public sealed partial class LogsViewModel : ObservableObject
             message.Contains("оркестратор", StringComparison.OrdinalIgnoreCase))
             return AppLogCategory.Orchestrator;
 
+        // ═══ v1.7.2 (issue #101): события движка zapret/winws — это отдельная категория,
+        // а не «ИИ». Проверяем их до проверок сканирования: строки про winws.exe и WinDivert
+        // встречаются и в отчётах проб, но по смыслу относятся к защите.
+        if (message.Contains("winws", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("zapret", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("WinDivert", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("Прямой запуск", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("Остановлено процессов", StringComparison.OrdinalIgnoreCase))
+            return AppLogCategory.Zapret;
+
         if (message.Contains("скан", StringComparison.OrdinalIgnoreCase) ||
             message.Contains("curl", StringComparison.OrdinalIgnoreCase) ||
             message.Contains("score", StringComparison.OrdinalIgnoreCase) ||
             message.Contains("рейтинг", StringComparison.OrdinalIgnoreCase))
             return AppLogCategory.ProfileScan;
 
-        if (message.Contains("winws", StringComparison.OrdinalIgnoreCase) ||
-            message.Contains("стратегия", StringComparison.OrdinalIgnoreCase) ||
+        if (message.Contains("стратегия", StringComparison.OrdinalIgnoreCase) ||
             message.Contains("PID", StringComparison.OrdinalIgnoreCase))
             return AppLogCategory.Process;
 

@@ -289,7 +289,7 @@ public sealed partial class ServiceViewModel : ObservableObject
             var listsDir = Path.GetDirectoryName(IpSetFilePath)!;
             Directory.CreateDirectory(listsDir);
             await File.WriteAllTextAsync(IpSetFilePath, content);
-            Application.Current.Dispatcher.Invoke(() =>
+            _ = Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 AddLog($"✅ IPSet обновлён ({content.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length} записей)");
                 Refresh();
@@ -297,14 +297,14 @@ public sealed partial class ServiceViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            Application.Current.Dispatcher.Invoke(() =>
+            _ = Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 AddLog($"❌ Ошибка скачивания IPSet: {ex.Message}");
             });
         }
         finally
         {
-            Application.Current.Dispatcher.Invoke(() => IsServiceBusy = false);
+            _ = Application.Current.Dispatcher.InvokeAsync(() => IsServiceBusy = false);
         }
     }
 
@@ -328,7 +328,7 @@ public sealed partial class ServiceViewModel : ObservableObject
             var hostsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "drivers", "etc", "hosts");
             if (!File.Exists(hostsPath))
             {
-                Application.Current.Dispatcher.Invoke(() => AddLog("❌ Файл hosts не найден"));
+                _ = Application.Current.Dispatcher.InvokeAsync(() => AddLog("❌ Файл hosts не найден"));
                 return;
             }
             var currentHosts = await File.ReadAllTextAsync(hostsPath);
@@ -336,7 +336,7 @@ public sealed partial class ServiceViewModel : ObservableObject
             var lastLine = newLines.LastOrDefault()?.Trim() ?? "";
             if (currentHosts.Contains(firstLine) && currentHosts.Contains(lastLine))
             {
-                Application.Current.Dispatcher.Invoke(() => AddLog("✅ Hosts файл актуален"));
+                _ = Application.Current.Dispatcher.InvokeAsync(() => AddLog("✅ Hosts файл актуален"));
                 return;
             }
             var tempPath = Path.GetTempFileName();
@@ -349,7 +349,7 @@ public sealed partial class ServiceViewModel : ObservableObject
                 Verb = "runas",
                 CreateNoWindow = true
             });
-            Application.Current.Dispatcher.Invoke(() =>
+            _ = Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 AddLog($"✅ Hosts обновлён ({newLines.Length} записей добавлено)");
                 Refresh();
@@ -357,14 +357,14 @@ public sealed partial class ServiceViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            Application.Current.Dispatcher.Invoke(() =>
+            _ = Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 AddLog($"❌ Ошибка обновления hosts: {ex.Message}");
             });
         }
         finally
         {
-            Application.Current.Dispatcher.Invoke(() => IsServiceBusy = false);
+            _ = Application.Current.Dispatcher.InvokeAsync(() => IsServiceBusy = false);
         }
     }
 
@@ -425,7 +425,7 @@ public sealed partial class ServiceViewModel : ObservableObject
             });
             AddLog("✅ Команды остановки отправлены");
             _ = Task.Delay(3000).ContinueWith(_ =>
-                Application.Current.Dispatcher.Invoke(Refresh));
+                Application.Current.Dispatcher.InvokeAsync(Refresh));
         }
         catch (Exception ex)
         {
