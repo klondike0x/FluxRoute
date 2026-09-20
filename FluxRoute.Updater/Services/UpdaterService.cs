@@ -52,10 +52,29 @@ public sealed partial class UpdaterService : IUpdaterService
     private readonly ILogger<UpdaterService> _logger;
     private readonly Func<IReadOnlyList<string>>? _getVersionMirrors;
 
+    /// <summary>
+    /// Проверка состояния драйвера WinDivert перед заменой файлов движка (ревью 1.7.2, issue #100).
+    /// </summary>
+    private readonly IWinDivertStateInspector _winDivertInspector;
+
+    /// <summary>
+    /// Сохранённые хеши версий движка (TOFU) — защита от подмены уже установленной версии
+    /// (ревью 2, блокер 3).
+    /// </summary>
+    private readonly EnginePinStore _enginePinStore = new();
+
+    /// <summary>Явное согласие пользователя принимать версии движка вне доверенного списка (TOFU).</summary>
+    private Func<bool>? _getAllowUnlistedEngineVersions;
+
+    /// <summary>Задаёт поставщика настройки «разрешать непроверенные версии движка».</summary>
+    public void SetAllowUnlistedEngineVersionsProvider(Func<bool>? provider) =>
+        _getAllowUnlistedEngineVersions = provider;
+
     public UpdaterService(IHttpClientFactory httpClientFactory)
     {
         _httpClientFactory = httpClientFactory;
         _logger = null!; // Для обратной совместимости (designer / тесты без DI)
+        _winDivertInspector = new WinDivertStateInspector(new ProcessRunner());
     }
 
     /// <summary>
@@ -65,11 +84,13 @@ public sealed partial class UpdaterService : IUpdaterService
     public UpdaterService(
         IHttpClientFactory httpClientFactory,
         ILogger<UpdaterService> logger,
-        Func<IReadOnlyList<string>>? getVersionMirrors = null)
+        Func<IReadOnlyList<string>>? getVersionMirrors = null,
+        IWinDivertStateInspector? winDivertStateInspector = null)
     {
         _httpClientFactory = httpClientFactory;
         _logger = logger;
         _getVersionMirrors = getVersionMirrors;
+        _winDivertInspector = winDivertStateInspector ?? new WinDivertStateInspector(new ProcessRunner());
     }
 
     /// <summary>
@@ -163,18 +184,19 @@ public sealed partial class UpdaterService : IUpdaterService
         var fetchResult = await FallbackHttpHelper.TryFetchFromMirrorsAsync(
             versionUrls, http, _logger, "engine.version", ct).ConfigureAwait(false);
 
-        if (fetchResult is not { } success)
+        if (fetchResult is null)
         {
             return (null, "Не удалось проверить версию движка ни через один источник.");
         }
 
-        var (raw, mirrorIndex) = success;
-        var remoteVersion = raw.Trim();
+        var (raw, mirrorIndex) = fetchResult.Value;
         var sourceLabel = mirrorIndex == 0 ? "Flowseal" : $"зеркало #{mirrorIndex}";
-        // ═══════════════════════════════════════════════════════════════
 
-        if (string.IsNullOrWhiteSpace(remoteVersion))
+        if (string.IsNullOrWhiteSpace(raw))
             return (null, $"Пустая версия от {sourceLabel}");
+
+        var remoteVersion = raw.Trim();
+        // ═══════════════════════════════════════════════════════════════
 
         var zipUrl = string.Format(ZipUrlTemplate, remoteVersion);
 
@@ -205,10 +227,9 @@ public sealed partial class UpdaterService : IUpdaterService
             onProgress($"📥 Источник: {update.DownloadUrl}");
             onProgress("⬇️ Скачиваем обновление (это может занять несколько минут)...");
 
-            // Defense-in-depth: ServicePointManager для обратной совместимости,
-            // хотя основной handler (HttpClientHandler) уже имеет явный SslProtocols
-            ServicePointManager.SecurityProtocol =
-                SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13;
+            // TLS задаётся на уровне handler'а (SocketsHttpHandler.EnabledSslProtocols в
+            // DefaultHttpClientFactory и явный SslProtocols у клиента скачивания). Устаревший
+            // ServicePointManager на SocketsHttpHandler не влияет и даёт только SYSLIB0014.
 
             // Используем отдельный Named HttpClient с таймаутом 300c, retry и явным SSL
             using var http = _httpClientFactory.CreateClient(HttpClientNames.UpdaterDownload);
@@ -221,8 +242,36 @@ public sealed partial class UpdaterService : IUpdaterService
                 return false;
             }
 
-            var hash = Convert.ToHexString(SHA256.HashData(bytes));
+            var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
             onProgress($"🔒 SHA-256: {hash}");
+
+            // ═══ v1.7.2 (ревью 2, блокер 3): доверенный хеш. Пин из сборки релиза
+            // (engine/flowseal-pin.txt) либо ранее сохранённый хеш этой версии; первая загрузка
+            // новой версии фиксируется после успешной установки (TOFU). ═══
+            var integrity = EvaluateEngineIntegrity(engineDir, update.Version, hash, onProgress);
+            if (!integrity.Accepted)
+            {
+                onProgress($"❌ {integrity.Reason}");
+                return false;
+            }
+
+            // ═══ Ревью 3: пин фиксируется ДО замены файлов, и ошибка записи — отказ, а не «успех»:
+            // иначе обновление считалось бы принятым, не оставив следа доверия. ═══
+            if (integrity.ShouldRecordPin)
+            {
+                try
+                {
+                    _enginePinStore.SavePin(update.Version, hash);
+                    onProgress($"🔐 Хеш версии {NormalizeVersion(update.Version)} зафиксирован для будущих обновлений.");
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    onProgress($"❌ Не удалось зафиксировать хеш версии {NormalizeVersion(update.Version)}: {ex.Message}. "
+                        + "Обновление не применено.");
+                    return false;
+                }
+            }
+
             await File.WriteAllBytesAsync(tempZip, bytes, ct).ConfigureAwait(false);
 
             // ── Шаг 2: Распаковываем в staging ────────────────────────────────────
@@ -251,7 +300,10 @@ public sealed partial class UpdaterService : IUpdaterService
                 return false;
 
             // ── Шаг 4: Останавливаем zapret ───────────────────────────────────────
-            StopZapretService(onProgress);
+            // ═══ Ревью 4: завершаем только свои процессы движка и не трогаем общую службу драйвера. ═══
+            StopOwnedEngineProcesses(engineDir, onProgress);
+
+            await ReportWinDivertStateAsync(onProgress, ct).ConfigureAwait(false);
 
             // ── Шаг 5: Backup текущего engine/ ────────────────────────────────────
             onProgress("💾 Создаём резервную копию engine/...");
@@ -263,17 +315,26 @@ public sealed partial class UpdaterService : IUpdaterService
 
             // ── Шаг 6: Применяем staging → engine/ ────────────────────────────────
             onProgress("🔄 Применяем обновление...");
-            var failedFiles = ApplyStaging(stagingDir, engineDir, onProgress);
+            var staging = ApplyStaging(stagingDir, engineDir, onProgress);
 
-            if (failedFiles.Count > 0)
+            if (staging.Failed.Count > 0)
             {
-                onProgress($"⚠️ Не удалось записать {failedFiles.Count} файл(ов). Откатываемся...");
+                onProgress($"⚠️ Не удалось записать {staging.Failed.Count} файл(ов). Откатываемся...");
                 var rolled = TryRollback(backupDir, engineDir, onProgress);
                 onProgress(rolled ? "↩️ Откат выполнен." : "❌ Откат не удался — проверьте папку .rollback вручную.");
                 return false;
             }
 
-            // ── Шаг 7: Фиксируем версию ───────────────────────────────────────────
+            if (staging.Deferred.Count > 0)
+            {
+                // ═══ Ревью 4: занятые файлы (обычно bin\WinDivert64.sys при загруженном драйвере)
+                // не мешают обновлению и не требуют остановки общей службы драйвера: они будут
+                // заменены при следующем запуске приложения. ═══
+                onProgress($"ℹ️ Занятые файлы ({staging.Deferred.Count}) будут заменены при следующем запуске FluxRoute: "
+                    + $"{string.Join(", ", staging.Deferred.Take(3))}");
+            }
+
+            // ── Шаг 7: Фиксируем версию (хеш зафиксирован до установки) ───────────
             SaveLocalVersion(engineDir, update.Version);
             onProgress($"✅ Обновление {NormalizeVersion(update.Version)} установлено!");
 
@@ -315,34 +376,80 @@ public sealed partial class UpdaterService : IUpdaterService
         }
     }
 
-    /// <summary>Останавливаем службу zapret и убиваем winws.exe</summary>
-    private static void StopZapretService(Action<string> onProgress)
+    /// <summary>
+    /// Проверяет целостность скачанного архива движка по зафиксированному или ранее сохранённому хешу
+    /// (ревью 2, блокер 3). Ошибка проверки означает отказ от установки.
+    /// </summary>
+    private EngineIntegrityResult EvaluateEngineIntegrity(
+        string engineDir,
+        string version,
+        string actualHash,
+        Action<string> onProgress)
     {
-        // WinDivert — отдельная kernel-служба. Остановка только zapret не
-        // освобождает bin\WinDivert64.sys, поэтому обновление получает sharing
-        // violation даже после завершения winws.exe.
-        StopWindowsService("zapret", "⏹ Останавливаем службу zapret...", onProgress);
+        var bundledPin = EnginePinFile.TryRead(engineDir);
+        var knownPin = _enginePinStore.GetPin(version);
+        var allowUnlisted = _getAllowUnlistedEngineVersions?.Invoke() ?? false;
+        var result = EngineUpdateIntegrityPolicy.Decide(version, actualHash, bundledPin, knownPin, allowUnlisted);
 
-        // Убиваем winws.exe на случай если остался
+        if (result.Accepted)
+        {
+            onProgress($"🔐 Проверка целостности движка: {result.Source}" +
+                       (result.Reason is null ? string.Empty : $". {result.Reason}"));
+        }
+
+        _logger?.LogInformation(
+            "Engine integrity check for {Version}: accepted={Accepted}, source={Source}, reason={Reason}",
+            version, result.Accepted, result.Source, result.Reason);
+
+        return result;
+    }
+
+    /// <summary>
+    /// Сообщает состояние драйвера WinDivert и предупреждает, если его файл придётся заменить
+    /// отложенно. Общая служба драйвера не останавливается (ревью 4).
+    /// </summary>
+    private async Task ReportWinDivertStateAsync(Action<string> onProgress, CancellationToken ct)
+    {
+        WinDivertStateSnapshot snapshot;
         try
         {
-            using var kill = new System.Diagnostics.Process();
-            kill.StartInfo = new System.Diagnostics.ProcessStartInfo("taskkill", "/IM winws.exe /F")
-            {
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true
-            };
-            kill.Start();
-            kill.WaitForExit(5000);
+            snapshot = await _winDivertInspector.QueryAsync(ct).ConfigureAwait(false);
         }
-        catch { }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            onProgress($"⚠️ Не удалось проверить состояние драйвера WinDivert: {ex.Message}");
+            return;
+        }
 
-        // Освобождаем WinDivert64.sys перед заменой файлов движка.
-        StopWindowsService("WinDivert", "⏹ Останавливаем драйвер WinDivert...", onProgress);
+        if (snapshot.State is WinDivertServiceState.Stopped or WinDivertServiceState.NotInstalled)
+            return;
 
-        // Даём время на освобождение файлов
-        Thread.Sleep(1500);
+        if (snapshot.MarkedForDeletion)
+        {
+            onProgress("⚠️ Служба WinDivert помечена Windows на удаление: файл драйвера будет заменён "
+                + "при следующем запуске приложения (после перезагрузки Windows).");
+            return;
+        }
+
+        onProgress($"ℹ️ Драйвер WinDivert: {snapshot.Describe()}. Общая служба драйвера не останавливается — "
+            + "занятый файл драйвера будет заменён при следующем запуске FluxRoute.");
+    }
+
+    /// <summary>
+    /// Завершает только свои процессы движка FluxRoute (по каталогу движка). Общая служба драйвера
+    /// WinDivert и чужие <c>winws.exe</c> не затрагиваются (ревью 4).
+    /// </summary>
+    private static void StopOwnedEngineProcesses(string engineDir, Action<string> onProgress)
+    {
+        onProgress("⏹ Завершаем свои процессы движка перед заменой файлов...");
+        var killed = OwnedProcessPolicy.KillOwned(engineDir, onProgress: onProgress);
+
+        if (killed == 0)
+            onProgress("ℹ️ Своих запущенных процессов движка не найдено.");
     }
 
     /// <summary>
@@ -477,9 +584,13 @@ public sealed partial class UpdaterService : IUpdaterService
     /// Применяет staging → engine/. Пропускает пользовательские файлы.
     /// Возвращает список относительных путей файлов, которые не удалось записать.
     /// </summary>
-    private static List<string> ApplyStaging(string stagingDir, string engineDir, Action<string> onProgress)
+    /// <summary>Итог применения staging: файлы с ошибкой и файлы, замену которых отложили.</summary>
+    internal sealed record StagingApplyResult(List<string> Failed, List<string> Deferred);
+
+    private static StagingApplyResult ApplyStaging(string stagingDir, string engineDir, Action<string> onProgress)
     {
         var failedFiles = new List<string>();
+        var deferredFiles = new List<string>();
 
         foreach (var file in Directory.EnumerateFiles(stagingDir, "*", SearchOption.AllDirectories))
         {
@@ -503,14 +614,25 @@ public sealed partial class UpdaterService : IUpdaterService
             }
             catch (IOException)
             {
-                failedFiles.Add(relativePath);
+                // ═══ Ревью 4: занятый файл откладываем — его заменит приложение при следующем
+                // запуске (PendingFileUpdates), без остановки чужого драйвера и чужих процессов. ═══
+                try
+                {
+                    PendingFileUpdates.DeferFile(engineDir, file, relativePath);
+                    deferredFiles.Add(relativePath);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    onProgress($"⚠️ Не удалось отложить {relativePath}: {ex.Message}");
+                    failedFiles.Add(relativePath);
+                }
             }
         }
 
         if (failedFiles.Count > 0)
             onProgress($"⚠️ Не записаны: {string.Join(", ", failedFiles.Take(5))}");
 
-        return failedFiles;
+        return new StagingApplyResult(failedFiles, deferredFiles);
     }
 
     /// <summary>

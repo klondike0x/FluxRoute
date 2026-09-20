@@ -1,0 +1,358 @@
+using System.Diagnostics;
+using FluxRoute.Core.Services;
+
+namespace FluxRoute.Core.Tests;
+
+/// <summary>
+/// Проверка правил обновления приложения (ревью 1.7.2, issue #100).
+/// Тесты работают с теми же аргументами robocopy, что попадают в BAT-заменщик, и с настоящим
+/// robocopy на временных каталогах: так подтверждается, что пользовательские engine/ и mods/
+/// действительно переживают обновление, а файлы приложения обновляются.
+/// </summary>
+public sealed class AppUpdateCopyPolicyTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "FluxRouteUpdateTests", Guid.NewGuid().ToString("N"));
+
+    public AppUpdateCopyPolicyTests() => Directory.CreateDirectory(_root);
+
+    [Fact]
+    public void PreservedDirectories_ContainEngineAndMods()
+    {
+        Assert.Contains("engine", AppUpdateCopyPolicy.PreservedDirectories, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("mods", AppUpdateCopyPolicy.PreservedDirectories, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void BuildRobocopyArguments_ExcludesPreservedDirectoriesAndUserSettings()
+    {
+        var arguments = AppUpdateCopyPolicy.BuildRobocopyArguments(@"C:\src", @"C:\dst");
+
+        Assert.Equal(@"C:\src", arguments[0]);
+        Assert.Equal(@"C:\dst", arguments[1]);
+        Assert.Contains("/E", arguments);
+
+        var list = arguments.ToList();
+
+        // Каждый каталог — отдельный аргумент после /XD: robocopy читает список путей до следующего ключа.
+        var excludeIndex = list.IndexOf("/XD");
+        Assert.True(excludeIndex >= 0, "Каталоги-исключения должны передаваться через /XD.");
+        Assert.Equal(
+            AppUpdateCopyPolicy.PreservedDirectories,
+            list.Skip(excludeIndex + 1).Take(AppUpdateCopyPolicy.PreservedDirectories.Length));
+        Assert.Contains("engine", AppUpdateCopyPolicy.PreservedDirectories, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("mods", AppUpdateCopyPolicy.PreservedDirectories, StringComparer.OrdinalIgnoreCase);
+
+        var filesIndex = list.IndexOf("/XF");
+        Assert.True(filesIndex >= 0);
+        Assert.Equal(
+            AppUpdateCopyPolicy.PreservedFiles,
+            list.Skip(filesIndex + 1).Take(AppUpdateCopyPolicy.PreservedFiles.Length));
+    }
+
+    [Fact]
+    public void BuildRobocopyCommand_QuotesPathsWithSpaces()
+    {
+        var command = AppUpdateCopyPolicy.BuildRobocopyCommand(@"C:\Program Files\FluxRoute", @"C:\dst");
+
+        Assert.Contains("\"C:\\Program Files\\FluxRoute\"", command, StringComparison.Ordinal);
+        Assert.Contains("/XD engine mods", command, StringComparison.Ordinal);
+        Assert.DoesNotContain("xcopy", command, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    [InlineData(3, true)]
+    [InlineData(7, true)]
+    [InlineData(8, false)]
+    [InlineData(16, false)]
+    public void IsCopySuccessful_MatchesRobocopyContract(int exitCode, bool expected)
+    {
+        Assert.Equal(expected, AppUpdateCopyPolicy.IsCopySuccessful(exitCode));
+    }
+
+    [Fact]
+    public void Upgrade_PreservesEngineAndMods_AndUpdatesApplicationFiles()
+    {
+        var installed = Path.Combine(_root, "installed");
+        var package = Path.Combine(_root, "package");
+
+        // Установка пользователя: свой движок, свой драйвер, свой мод и свои настройки.
+        Directory.CreateDirectory(Path.Combine(installed, "engine", "bin"));
+        Directory.CreateDirectory(Path.Combine(installed, "mods", "user-mod"));
+        File.WriteAllText(Path.Combine(installed, "engine", "bin", "WinDivert64.sys"), "user-driver-2.2");
+        File.WriteAllText(Path.Combine(installed, "engine", "version.txt"), "user-engine");
+        File.WriteAllText(Path.Combine(installed, "mods", "user-mod", "start.bat"), "rem user mod");
+        File.WriteAllText(Path.Combine(installed, "fluxroute-settings.json"), "{\"user\":true}");
+        File.WriteAllText(Path.Combine(installed, "FluxRoute.exe"), "old-app");
+
+        // Пакет обновления: снапшот движка из релиза, чужие моды, новый exe и новая локализация.
+        Directory.CreateDirectory(Path.Combine(package, "engine", "bin"));
+        Directory.CreateDirectory(Path.Combine(package, "mods", "bundled-mod"));
+        Directory.CreateDirectory(Path.Combine(package, "ru"));
+        File.WriteAllText(Path.Combine(package, "engine", "bin", "WinDivert64.sys"), "bundled-driver-2.3");
+        File.WriteAllText(Path.Combine(package, "engine", "version.txt"), "bundled-engine");
+        File.WriteAllText(Path.Combine(package, "mods", "bundled-mod", "start.bat"), "rem bundled");
+        File.WriteAllText(Path.Combine(package, "FluxRoute.exe"), "new-app");
+        File.WriteAllText(Path.Combine(package, "ru", "FluxRoute.resources.dll"), "ru-resources");
+
+        // ═══ Ревью 4: делаем случай «одинаковый размер и одинаковое время изменения» — без /IS /IT
+        // robocopy пропускал такой файл, и тест вёл себя недетерминированно. ═══
+        var sameSizeInstalled = Path.Combine(installed, "FluxRoute.resources.dll");
+        File.WriteAllText(sameSizeInstalled, "old-resources");
+        var sameSizeSource = Path.Combine(package, "FluxRoute.resources.dll");
+        // Длина строки совпадает с установленной версией — файлы отличаются только содержимым.
+        File.WriteAllText(sameSizeSource, "new-resources");
+        var timestamp = new DateTime(2026, 9, 19, 12, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(sameSizeInstalled, timestamp);
+        File.SetLastWriteTimeUtc(sameSizeSource, timestamp);
+
+        // Пакетный файл с тем же именем и размером, но другим содержимым, должен быть скопирован.
+        RunRobocopy(package, installed);
+
+        Assert.Equal(
+            File.ReadAllText(sameSizeSource),
+            File.ReadAllText(sameSizeInstalled));
+
+        Assert.Equal("user-driver-2.2", File.ReadAllText(Path.Combine(installed, "engine", "bin", "WinDivert64.sys")));
+        Assert.Equal("user-engine", File.ReadAllText(Path.Combine(installed, "engine", "version.txt")));
+        Assert.True(File.Exists(Path.Combine(installed, "mods", "user-mod", "start.bat")));
+        Assert.False(Directory.Exists(Path.Combine(installed, "mods", "bundled-mod")));
+        Assert.Equal("{\"user\":true}", File.ReadAllText(Path.Combine(installed, "fluxroute-settings.json")));
+
+        Assert.Equal("new-app", File.ReadAllText(Path.Combine(installed, "FluxRoute.exe")));
+        Assert.Equal("ru-resources", File.ReadAllText(Path.Combine(installed, "ru", "FluxRoute.resources.dll")));
+    }
+
+    [Fact]
+    public void Upgrade_KeepsWinDivertDriver_WhenDriverIsLoadedByAnotherProcess()
+    {
+        // Имитация занятого драйвера: файл открыт без общего доступа на чтение/запись.
+        var installed = Path.Combine(_root, "locked");
+        var package = Path.Combine(_root, "package2");
+        Directory.CreateDirectory(Path.Combine(installed, "engine", "bin"));
+        Directory.CreateDirectory(Path.Combine(package, "engine", "bin"));
+        var installedDriver = Path.Combine(installed, "engine", "bin", "WinDivert64.sys");
+        File.WriteAllText(installedDriver, "loaded-driver");
+        File.WriteAllText(Path.Combine(package, "engine", "bin", "WinDivert64.sys"), "package-driver");
+        File.WriteAllText(Path.Combine(package, "FluxRoute.exe"), "new-app");
+
+        using (File.Open(installedDriver, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            RunRobocopy(package, installed);
+        }
+
+        Assert.Equal("loaded-driver", File.ReadAllText(installedDriver));
+    }
+
+    private static void RunRobocopy(string source, string target)
+    {
+        var arguments = AppUpdateCopyPolicy.BuildRobocopyArguments(source, target);
+        var startInfo = new ProcessStartInfo("robocopy")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+
+        foreach (var argument in arguments)
+            startInfo.ArgumentList.Add(argument);
+
+        using var process = Process.Start(startInfo);
+        Assert.NotNull(process);
+        process!.WaitForExit(30_000);
+
+        Assert.True(
+            AppUpdateCopyPolicy.IsCopySuccessful(process.ExitCode),
+            $"robocopy завершился с кодом {process.ExitCode}: {process.StandardOutput.ReadToEnd()}");
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_root))
+                Directory.Delete(_root, recursive: true);
+        }
+        catch
+        {
+            // Временные каталоги может держать robocopy — на результат теста это не влияет.
+        }
+    }
+}
+
+/// <summary>
+/// Контракт упаковки: installer обязан обновлять тот же набор файлов, что portable-заменщик,
+/// и не перезаписывать пользовательские engine/ и mods/ (ревью 1.7.2, issue #100).
+/// Тест читает настоящий installer/FluxRoute.iss — расхождение ловится до сборки релиза.
+/// </summary>
+public sealed class InstallerPackageContractTests
+{
+    private static readonly string[] ExpectedSatelliteDirectories =
+    [
+        "cs", "de", "es", "fr", "it", "ja", "ko", "pl", "pt-BR", "ru", "sv", "tr", "zh-CN", "zh-Hans", "zh-Hant"
+    ];
+
+    [Fact]
+    public void Iss_ExistsAndKeepsEngineAndModsOutOfRecursiveAppCopy()
+    {
+        var iss = ReadIss();
+
+        // Рекурсивные записи не должны захватывать пользовательские каталоги.
+        foreach (var entry in GetFileEntries(iss))
+        {
+            var source = GetParameter(entry, "Source");
+            var flags = GetParameter(entry, "Flags");
+
+            var touchesPreservedDirectory = AppUpdateCopyPolicy.PreservedDirectories
+                .Any(directory => source.Contains($"\\{directory}\\", StringComparison.OrdinalIgnoreCase));
+
+            if (!touchesPreservedDirectory)
+                continue;
+
+            // Для engine/ и mods/ допустима только запись «ставить в новую установку»: с Check
+            // и onlyifdoesntexist, чтобы на обновлении каталог не трогали вовсе.
+            Assert.Contains("onlyifdoesntexist", flags, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Check:", entry, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void Iss_DefinesPresenceChecks_ForEngineAndMods()
+    {
+        var iss = ReadIss();
+
+        Assert.Contains("function EngineDirectoryMissing", iss, StringComparison.Ordinal);
+        Assert.Contains("function ModsDirectoryMissing", iss, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Iss_EnumeratesSatelliteDirectories_SoNoWildcardCanTouchUserData()
+    {
+        var iss = ReadIss();
+        var sources = GetFileEntries(iss).Select(entry => GetParameter(entry, "Source")).ToList();
+
+        foreach (var directory in ExpectedSatelliteDirectories)
+        {
+            Assert.True(
+                sources.Any(source => source.Equals($"..\\publish\\{directory}\\*", StringComparison.OrdinalIgnoreCase)),
+                $"Каталог {directory} должен копироваться отдельной записью [Files].");
+        }
+
+        // Общая запись корневых файлов — без рекурсии, иначе она затянет engine/ и mods/.
+        var rootEntry = GetFileEntries(iss)
+            .First(entry => GetParameter(entry, "Source").Equals("..\\publish\\*", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain("recursesubdirs", GetParameter(rootEntry, "Flags"), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void PortableUpdater_AndInstaller_UseTheSamePreservedDirectories()
+    {
+        var iss = ReadIss();
+        foreach (var directory in AppUpdateCopyPolicy.PreservedDirectories)
+        {
+            Assert.Contains($"..\\publish\\{directory}\\*", iss, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var robocopy = AppUpdateCopyPolicy.BuildRobocopyCommand(@"C:\src", @"C:\dst");
+        foreach (var directory in AppUpdateCopyPolicy.PreservedDirectories)
+            Assert.Contains(directory, robocopy, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Iss_RequiresExplicitAppVersion()
+    {
+        // Ревью 2: сборка без /DAppVersion не должна молча давать installer с версией 0.0.0.
+        var iss = ReadIss();
+
+        Assert.DoesNotContain("#define AppVersion \"0.0.0\"", iss, StringComparison.Ordinal);
+        Assert.Contains("#error", iss, StringComparison.Ordinal);
+        Assert.Contains("AppVersion", iss, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Iss_SkipsEntriesWithoutSources_SoCompileDoesNotFail()
+    {
+        // В single-file публикации каталоги локализаций могут быть пустыми, а каталога mods может
+        // не быть вовсе: без skipifsourcedoesntexist компилятор Inno падает с «No files found matching»
+        // (проверено сборкой installer'а при ревью 1.7.2).
+        var iss = ReadIss();
+
+        foreach (var entry in GetFileEntries(iss))
+        {
+            var source = GetParameter(entry, "Source");
+            if (source.Equals("..\\publish\\*", StringComparison.OrdinalIgnoreCase))
+                continue; // корневые файлы приложения есть всегда
+
+            Assert.Contains("skipifsourcedoesntexist", GetParameter(entry, "Flags"), StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void Iss_CachesDirectoryProbe_BeforeCopyingPreservedDirectories()
+    {
+        // Inno Setup вызывает Check для каждого файла записи: если проверять DirExists на каждом
+        // файле, первый же скопированный файл создаёт каталог и остальные файлы записи пропускаются
+        // (проверено установкой installer'а при ревью 1.7.2). Поэтому результат замера кэшируется.
+        var iss = ReadIss();
+
+        Assert.Contains("EngineDirectoryProbed", iss, StringComparison.Ordinal);
+        Assert.Contains("ModsDirectoryProbed", iss, StringComparison.Ordinal);
+        Assert.Contains("if not EngineDirectoryProbed then", iss, StringComparison.Ordinal);
+        Assert.Contains("if not ModsDirectoryProbed then", iss, StringComparison.Ordinal);
+    }
+
+    private static string ReadIss()
+    {
+        var path = Path.Combine(FindRepositoryRoot(), "installer", "FluxRoute.iss");
+        Assert.True(File.Exists(path), $"Не найден {path}");
+        return File.ReadAllText(path);
+    }
+
+    private static IEnumerable<string> GetFileEntries(string iss)
+    {
+        var section = iss;
+        var filesIndex = iss.IndexOf("[Files]", StringComparison.Ordinal);
+        Assert.True(filesIndex >= 0, "В .iss нет секции [Files].");
+        section = iss[filesIndex..];
+
+        var endIndex = section.IndexOf("\n[", StringComparison.Ordinal);
+        if (endIndex > 0)
+            section = section[..endIndex];
+
+        return section
+            .Split('\n')
+            .Select(line => line.Trim())
+            .Where(line => line.StartsWith("Source:", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+    }
+
+    private static string GetParameter(string entry, string name)
+    {
+        foreach (var part in entry.Split(';'))
+        {
+            var trimmed = part.Trim();
+            if (!trimmed.StartsWith(name + ":", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            return trimmed[(name.Length + 1)..].Trim().Trim('"');
+        }
+
+        return string.Empty;
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "FluxRoute.slnx")))
+                return directory.FullName;
+
+            directory = directory.Parent;
+        }
+
+        throw new InvalidOperationException("Не удалось найти корень репозитория (FluxRoute.slnx).");
+    }
+}

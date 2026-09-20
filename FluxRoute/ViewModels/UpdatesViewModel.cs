@@ -98,7 +98,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
         _pendingUpdate = update;
         if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
         {
-            Application.Current.Dispatcher.Invoke(() =>
+            _ = Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 UpdateStatus = $"Доступна новая версия: {update.Version}";
 
@@ -214,7 +214,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             {
                 if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
                 {
-                    Application.Current.Dispatcher.Invoke(() =>
+                    _ = Application.Current.Dispatcher.InvokeAsync(() =>
                     {
                         UpdateStatus = msg;
                         _addAppLog(msg);
@@ -316,7 +316,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             msg =>
             {
                 if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
-                    Application.Current.Dispatcher.Invoke(() =>
+                    _ = Application.Current.Dispatcher.InvokeAsync(() =>
                     {
                         AppUpdateStatus = msg;
                         AddLog(msg);
@@ -345,7 +345,17 @@ public sealed partial class UpdatesViewModel : ObservableObject
                     break;
             }
 
-            Application.Current?.Dispatcher.Invoke(() => Application.Current.Shutdown());
+            // ═══ Ревью 2: останавливаем хост асинхронно перед завершением, чтобы к моменту
+            // Shutdown сервисы были освобождены, а мьютекс отпущен. ═══
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher is not null)
+            {
+                await dispatcher.InvokeAsync(async () =>
+                {
+                    await App.PrepareShutdownAsync().ConfigureAwait(true);
+                    Application.Current?.Shutdown();
+                }).Task.Unwrap().ConfigureAwait(true);
+            }
         }
         else
         {
@@ -356,6 +366,12 @@ public sealed partial class UpdatesViewModel : ObservableObject
 
     public async Task AutoDownloadEngineAsync()
     {
+        // ═══ Ревью 3: автоскачивание начинается с диалога подтверждения, поэтому без UI-потока
+        // оно невозможно и не должно выполняться: иначе блокирующее ожидание диспетчера
+        // останавливало конструктор MainViewModel (тесты, хедлесс-режим). ═══
+        if (Application.Current is null)
+            return;
+
         IsDownloadingEngine = true;
         EngineDownloadStatus = "🔍 Поиск последней версии Flowseal...";
 
@@ -366,7 +382,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             {
                 if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
                 {
-                    Application.Current.Dispatcher.Invoke(() =>
+                    _ = Application.Current.Dispatcher.InvokeAsync(() =>
                     {
                         EngineDownloadStatus = $"❌ {error ?? "Не удалось получить информацию о релизе"}";
                         _addAppLog($"❌ Flowseal: {error ?? "неизвестная ошибка"}");
@@ -379,7 +395,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             var confirmed = false;
             if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
             {
-                confirmed = Application.Current.Dispatcher.Invoke(() =>
+                confirmed = await Application.Current.Dispatcher.InvokeAsync(() =>
                     CustomDialog.Show(
                         "⬇️ Скачивание Flowseal",
                         $"Для работы FluxRoute необходим движок Flowseal (v{update.Version}).\n\n" +
@@ -395,7 +411,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             {
                 if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
                 {
-                    Application.Current.Dispatcher.Invoke(() =>
+                    _ = Application.Current.Dispatcher.InvokeAsync(() =>
                     {
                         EngineDownloadStatus = "⏹ Скачивание отменено пользователем";
                         _addAppLog("⏹ Пользователь отменил скачивание Flowseal");
@@ -408,9 +424,9 @@ public sealed partial class UpdatesViewModel : ObservableObject
             var success = await _updater.InstallUpdateAsync(EngineDir, update,
                 msg =>
                 {
-                    if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
+                    if (Application.Current is not null && !Application.Current.Dispatcher.HasShutdownStarted)
                     {
-                        Application.Current.Dispatcher.Invoke(() =>
+                        _ = Application.Current.Dispatcher.InvokeAsync(() =>
                         {
                             EngineDownloadStatus = msg;
                             _addAppLog(msg);
@@ -420,7 +436,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
 
             if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
             {
-                Application.Current.Dispatcher.Invoke(() =>
+                _ = Application.Current.Dispatcher.InvokeAsync(() =>
                 {
                     if (success)
                     {
@@ -444,7 +460,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
         {
             if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
             {
-                Application.Current.Dispatcher.Invoke(() =>
+                _ = Application.Current.Dispatcher.InvokeAsync(() =>
                 {
                     EngineDownloadStatus = $"❌ Ошибка: {ex.Message}";
                     _addAppLog($"❌ Автоскачивание Flowseal: {ex.Message}");

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Principal;
 using System.Threading;
 
+using FluxRoute.Core.Services;
 namespace FluxRoute.Updater.Services;
 
 /// <summary>
@@ -192,67 +193,15 @@ public static class UpdateElevationPolicy
     /// Если защиту поднимали с правами администратора, вызовы молча не сработают, и тогда
     /// <see cref="NeedsElevation"/> отправит BAT на путь с UAC.
     /// </summary>
-    public static void StopEnginesBestEffort()
+    public static void StopEnginesBestEffort(string engineDirectory, Action<string>? onProgress = null)
     {
-        foreach (var name in EngineProcessNames)
-        {
-            try
-            {
-                var processes = Process.GetProcessesByName(name);
-                foreach (var process in processes)
-                {
-                    try
-                    {
-                        process.Kill(entireProcessTree: true);
-                    }
-                    catch
-                    {
-                        // Процесс с повышением прав — его снимет BAT с Verb = "runas".
-                    }
-                    finally
-                    {
-                        process.Dispose();
-                    }
-                }
-            }
-            catch
-            {
-                // Список процессов недоступен — делегируем очистку BAT.
-            }
-        }
-
-        StopDriverServiceBestEffort();
+        // ═══ Ревью 4: завершаем ТОЛЬКО свои процессы движка (по каталогу движка FluxRoute).
+        // Раньше здесь убивались все процессы с именами winws/winws2/WinDivert и останавливалась
+        // общая служба драйвера — это затрагивало другие программы обхода DPI. ═══
+        OwnedProcessPolicy.KillOwned(engineDirectory, onProgress: onProgress);
     }
 
-    /// <summary>
-    /// Пробует остановить службу WinDivert без повышения и ждёт перехода в STOPPED до трёх секунд,
-    /// чтобы <see cref="IsDriverServiceRunning"/> не считал выгружающийся драйвер живым
-    /// (у WinDivert выгрузка занимает несколько секунд).
-    /// </summary>
-    private static void StopDriverServiceBestEffort()
-    {
-        try
-        {
-            using var stop = new Process
-            {
-                StartInfo = new ProcessStartInfo("sc.exe", $"stop \"{DriverServiceName}\"")
-                {
-                    CreateNoWindow         = true,
-                    UseShellExecute        = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError  = true
-                }
-            };
-            stop.Start();
-            stop.WaitForExit(10000);
-        }
-        catch
-        {
-            // Прав нет — службу снимет BAT с Verb = "runas".
-        }
-
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);
-        while (DateTime.UtcNow < deadline && IsDriverServiceRunning())
-            Thread.Sleep(250);
-    }
+    // ═══ Ревью 4: служба драйвера WinDivert общая для всех программ обхода DPI, поэтому
+    // обновление её НЕ останавливает. Занятый файл драйвера заменяется отложенно при следующем
+    // запуске приложения (FluxRoute.Core.Services.PendingFileUpdates). ═══
 }

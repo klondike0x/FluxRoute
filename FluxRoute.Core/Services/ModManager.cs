@@ -11,16 +11,23 @@ public sealed class ModManager : IModManager, IDisposable
     private readonly string? _engineDir;
     private readonly string _statusFilePath;
     private readonly ILogger<ModManager> _logger;
+    private readonly IHttpClientFactory _httpClientFactory;
     private readonly Dictionary<string, ModStatus> _statusCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ModInfo> _modCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _statusLock = new(1, 1);
 
-    public ModManager(string modsPath, ILogger<ModManager> logger, string? engineDir = null)
+    public ModManager(
+        string modsPath,
+        ILogger<ModManager> logger,
+        string? engineDir = null,
+        IHttpClientFactory? httpClientFactory = null)
     {
         _modsPath = modsPath ?? throw new ArgumentNullException(nameof(modsPath));
         _engineDir = engineDir;
         _statusFilePath = Path.Combine(_modsPath, "status.json");
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        // ═══ Ревью 3: клиент приходит из DI; фабрика Core — резерв для тестов и дизайнера. ═══
+        _httpClientFactory = httpClientFactory ?? DefaultHttpClientFactory.Instance;
     }
 
     public async Task<List<ModInfo>> ScanModsAsync(CancellationToken ct = default)
@@ -699,15 +706,10 @@ public sealed class ModManager : IModManager, IDisposable
     /// </summary>
     private async Task<string> DownloadGithubZipAsync(string owner, string repo, CancellationToken ct)
     {
-        var client = new HttpClient(new HttpClientHandler
-        {
-            AllowAutoRedirect = true,
-            AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate
-        })
-        {
-            Timeout = TimeSpan.FromSeconds(60)
-        };
-        client.DefaultRequestHeaders.Add("User-Agent", "FluxRoute-Mods");
+        // ═══ Ревью 3: без прямого new HttpClient — клиент берётся у фабрики. ═══
+        using var client = _httpClientFactory.CreateClient(HttpClientNames.Mods);
+        if (!client.DefaultRequestHeaders.Contains("User-Agent"))
+            client.DefaultRequestHeaders.Add("User-Agent", "FluxRoute-Mods");
 
         // 1. Узнаём default branch (zipball_url в API-ответе может отсутствовать)
         string defaultBranch = "main";
