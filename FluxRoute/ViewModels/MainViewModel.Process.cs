@@ -1234,8 +1234,10 @@ public partial class MainViewModel
         var stillRunning = await Task.Run(() => CollectOwnedProtectionProcesses().Count).ConfigureAwait(true);
         if (stillRunning > 0)
         {
+            // Единственный экземпляр НЕ освобождается: блокировку снимет ОС при завершении процесса,
+            // поэтому новая копия не стартует при живом движке (ревью 13–15).
             var message = $"Свои процессы защиты не завершились за {MaxOwnedProcessStopAttempts} попыток "
-                + $"({stillRunning} шт.) — единственный экземпляр освобождается, чтобы завершение не зависло.";
+                + $"({stillRunning} шт.) — единственный экземпляр не освобождается.";
             Debug.WriteLine(message);
             AddZapretLog($"⚠️ {message}");
         }

@@ -65,14 +65,20 @@ public sealed class EmergencyShutdownRunner
     /// </summary>
     public Func<bool>? ReleasePrecondition { get; init; }
 
-    public Thread Start()
-    {
-        var thread = new Thread(RunCore)
+    /// <summary>
+    /// Создаёт поток аварийного завершения: НЕ фоновый, поэтому процесс не завершится, пока остановка
+    /// не выполнена. Вынесено отдельно, чтобы тест проверял признак потока, пока он жив (ревью 15).
+    /// </summary>
+    public static Thread CreateShutdownThread(Action body) =>
+        new(new ThreadStart(body))
         {
-            // false — поток НЕ фоновый: процесс не завершится, пока остановка не выполнена.
             IsBackground = false,
             Name = "FluxRoute.EmergencyShutdown"
         };
+
+    public Thread Start()
+    {
+        var thread = CreateShutdownThread(RunCore);
 
         IsRunning = true;
         thread.Start();

@@ -261,6 +261,46 @@ public partial class MainViewModel
         return Path.Combine(engine, "bin", "winws2.exe");
     }
 
+    /// <summary>
+    /// Работает ли zapret2 (winws2). Проверяется и по состоянию сервиса, и по процессам из каталогов
+    /// zapret2: предусловие освобождения единственного экземпляра должно учитывать оба движка (ревью 15).
+    /// </summary>
+    internal bool IsZapret2Running =>
+        (_zapret2StatusService?.Current.Winws2Running ?? false) || IsZapret2ProcessRunning();
+
+    /// <summary>Есть ли живой winws2 из каталогов zapret2 (engine2, engine/zapret2, engine).</summary>
+    private bool IsZapret2ProcessRunning()
+    {
+        var roots = new[]
+        {
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine2"),
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine", "zapret2"),
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine")
+        }
+        .Select(path => Path.GetFullPath(path))
+        .ToArray();
+
+        foreach (var candidate in System.Diagnostics.Process.GetProcessesByName("winws2"))
+        {
+            try
+            {
+                var path = Path.GetFullPath(candidate.MainModule?.FileName ?? string.Empty);
+                if (roots.Any(root => path.StartsWith(root, StringComparison.OrdinalIgnoreCase)))
+                    return true;
+            }
+            catch
+            {
+                // Процесс завершился или недоступен — проверяем следующий.
+            }
+            finally
+            {
+                candidate.Dispose();
+            }
+        }
+
+        return false;
+    }
+
     private string GetZapret2EngineDirectory()
     {
         var candidates = new[]

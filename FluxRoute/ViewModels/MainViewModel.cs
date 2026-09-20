@@ -158,7 +158,8 @@ public partial class MainViewModel : ObservableObject
     /// Остались ли свои процессы защиты. Проверяется перед освобождением единственного экземпляра:
     /// пока процесс движка жив, блокировка не снимается (ревью 13).
     /// </summary>
-    internal bool HasOwnedProtectionProcesses => CollectOwnedProtectionProcesses().Count > 0;
+    internal bool HasOwnedProtectionProcesses =>
+        CollectOwnedProtectionProcesses().Count > 0 || IsZapret2Running;
 
     /// <summary>Имена шагов завершения в порядке выполнения — для тестов production-последовательности.</summary>
     internal IReadOnlyList<string> ShutdownStepNames => BuildShutdownSteps().Select(step => step.Name).ToList();

@@ -12,15 +12,40 @@ namespace FluxRoute.Core.Tests;
 /// </summary>
 public sealed class EmergencyShutdownRunnerTests
 {
+    /// <summary>
+    /// Ревью 15: признак потока проверяется, ПОКА он жив (чтение <c>IsBackground</c> у завершившегося
+    /// потока бросает <c>ThreadStateException</c> и делало тест нестабильным). Поток удерживается
+    /// событием до проверки.
+    /// </summary>
     [Fact]
-    public void Start_UsesForegroundThread_SoProcessCannotExitBeforeShutdown()
+    public void CreateShutdownThread_UsesForegroundThread_SoProcessCannotExitBeforeShutdown()
+    {
+        using var release = new ManualResetEventSlim(false);
+
+        var thread = EmergencyShutdownRunner.CreateShutdownThread(() => release.Wait(TimeSpan.FromSeconds(10)));
+        thread.Start();
+
+        try
+        {
+            Assert.False(thread.IsBackground);
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        Assert.True(thread.Join(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public void Start_RunsForegroundThread_AndCompletes()
     {
         var runner = new EmergencyShutdownRunner(() => Task.CompletedTask, () => { });
 
         var thread = runner.Start();
 
-        Assert.False(thread.IsBackground);
         Assert.True(thread.Join(TimeSpan.FromSeconds(10)));
+        Assert.False(runner.IsRunning);
     }
 
     [Fact]
