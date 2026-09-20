@@ -26,11 +26,53 @@ public partial class App : Application
 {
     private IHost? _host;
 
+    /// <summary>Хост уже остановлен (асинхронный путь завершения) — повторно не останавливаем.</summary>
+    private bool _hostStopped;
+
+    /// <summary>
+    /// Токен времени жизни приложения: фоновые операции (восстановление DoH) привязаны к нему и
+    /// отменяются при завершении (ревью 3).
+    /// </summary>
+    private readonly CancellationTokenSource _lifetimeCts = new();
+
+    /// <summary>Фоновое восстановление DoH: при завершении ограниченно дожидаемся его остановки.</summary>
+    private Task? _dohRecoveryTask;
+
+    /// <summary>
+    /// Сторож единственного экземпляра (issue #103). Второй процесс не поднимает движок и трей,
+    /// а просит уже запущенный экземпляр показать окно.
+    /// </summary>
+    private SingleInstanceCoordinator? _singleInstance;
+
+    /// <summary>Сообщение о старте без прав для журнала главного окна (автозапуск при входе).</summary>
+    private string? _adminStartupNotice;
+
+    /// <summary>Сообщение о сбое восстановления DoH для журнала главного окна (issue #90, #105).</summary>
+    private string? _dohRecoveryNotice;
+
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
         Log.Logger = ConfigureSerilog(new LoggerConfiguration()).CreateLogger();
+
+        // ═══ v1.7.2: единственный экземпляр (issue #103) ═══
+        // Автозапуск по реестру и по Планировщику одновременно (или повторный клик по ярлыку)
+        // поднимали два процесса: два значка в трее, два запроса прав, а выход из одного
+        // выполняет глобальный taskkill winws.exe и гасит защиту второго.
+        _singleInstance = new SingleInstanceCoordinator();
+        if (!_singleInstance.TryAcquire())
+        {
+            Log.Warning("FluxRoute уже запущен — второй экземпляр завершается и показывает окно первого.");
+            _singleInstance.RequestActivation();
+            _singleInstance.Dispose();
+            _singleInstance = null;
+            Shutdown();
+            return;
+        }
+
+        _singleInstance.ActivationRequested += OnActivationRequested;
+        // ═══════════════════════════════════════════════════
 
         try
         {
@@ -40,9 +82,21 @@ public partial class App : Application
                 .ConfigureServices(ConfigureApplicationServices)
                 .Build();
 
+            // ═══ Ревью 4: применяем отложенные файлы движка (обычно bin\WinDivert64.sys, который
+            // был занят при обновлении). Делается до старта защиты, когда драйвер ещё не загружен. ═══
+            ApplyPendingEngineUpdates();
+
             await _host.StartAsync();
 
-            await _host.Services.GetRequiredService<IDohStartupRecovery>().RecoverAsync();
+            // ═══ v1.7.2 (issue #90, #105): восстановление незавершённой DoH-операции больше не
+            // блокирует запуск и не роняет его. Раньше ошибка восстановления доходила до catch ниже
+            // и пользователь видел «Критическая ошибка запуска» — приложение не стартовало вообще,
+            // даже после переустановки (журнал операции хранится в пользовательских настройках).
+            // Настройки DoH применяются через IDohSystemConfigurationService, который сам
+            // повторяет восстановление перед применением, поэтому здесь достаточно фоновой попытки.
+            // ═══ Ревью 3: фоновая задача привязана к токену времени жизни приложения и
+            // дожидается завершения при выходе. ═══
+            _dohRecoveryTask = RecoverPendingDohOperationAsync(_lifetimeCts.Token);
 
             Log.Information("FluxRoute application host started. Arguments: {Arguments}", e.Args);
 
@@ -53,33 +107,54 @@ public partial class App : Application
                 Log.Warning("FluxRoute is running without administrator privileges.");
 
                 var adminSettings = settingsService.Load();
-                var showAdminPrompt = true;
-                if (adminSettings.RememberAdminChoice)
-                {
-                    if (adminSettings.AdminChoiceContinueWithout)
-                    {
-                        Log.Information("Admin prompt skipped: user chose to continue without admin (remembered).");
-                        showAdminPrompt = false;
-                    }
-                    else
-                    {
-                        Log.Information("Admin prompt skipped: restarting as admin (remembered).");
-                        if (RestartAsAdmin(e.Args))
-                        {
-                            Shutdown();
-                            return;
-                        }
+                // ═══ v1.7.2: автозапуск не спрашивает права и не перезапускается через UAC (issue #103) ═══
+                var isAutostartLaunch = IsAutostartLaunch(e.Args);
+                var decision = AdminStartupPolicy.Decide(
+                    isElevated: false,
+                    isAutostartLaunch: isAutostartLaunch,
+                    rememberChoice: adminSettings.RememberAdminChoice,
+                    continueWithoutAdmin: adminSettings.AdminChoiceContinueWithout);
 
-                        Log.Warning("Remembered administrator elevation failed or was cancelled; showing the admin prompt again.");
-                        adminSettings.RememberAdminChoice = false;
-                        TrySaveAdminSettings(settingsService, adminSettings);
+                if (decision == AdminStartupAction.RelaunchElevated)
+                {
+                    Log.Information("Admin prompt skipped: restarting as admin (remembered).");
+
+                    // ═══ Ревью 4: единственный экземпляр НЕ освобождается заранее. Копия с правами
+                    // дожидается освобождения (SingleInstanceCoordinator ждёт до 10 секунд),
+                    // а мы отпускаем блокировку только после полной остановки хоста и сервисов. ═══
+                    if (RestartAsAdmin(e.Args))
+                    {
+                        await StopHostAsync().ConfigureAwait(false);
+                        Shutdown();
+                        return;
                     }
+
+                    // Запомненный перезапуск не удался (UAC отменён) — ничего не останавливали,
+                    // показываем выбор ещё раз, как раньше.
+                    Log.Warning("Remembered administrator elevation failed or was cancelled; showing the admin prompt again.");
+
+                    adminSettings.RememberAdminChoice = false;
+                    TrySaveAdminSettings(settingsService, adminSettings);
+                    decision = AdminStartupAction.PromptUser;
                 }
 
-                if (showAdminPrompt)
+                if (decision == AdminStartupAction.ContinueWithNotice)
+                {
+                    // Автозапуск при входе в систему: запрос UAC здесь повторялся бы на каждом
+                    // логине и блокировал вход. Права для автозапуска даёт задача Планировщика.
+                    _adminStartupNotice = "FluxRoute запущен из автозапуска без прав администратора. "
+                        + "Чтобы автозапуск запускался сразу с правами, включите «Использовать планировщик для автозапуска».";
+                    Log.Information("Autostart launch without administrator privileges: UAC prompt skipped.");
+                }
+
+                if (decision == AdminStartupAction.PromptUser)
                 {
                     // Временно переключаем, чтобы закрытие диалога не завершило приложение.
                     ShutdownMode = ShutdownMode.OnExplicitShutdown;
+
+                    // Диалог сам может поднять процесс с правами (кнопка «Перезапустить»),
+                    // поэтому мьютекс отпускаем до показа окна.
+                    _singleInstance?.Release();
 
                     var prompt = new AdminPromptWindow();
                     prompt.ShowDialog();
@@ -95,6 +170,14 @@ public partial class App : Application
                     if (!prompt.ChoiceMade || !prompt.ContinueWithoutAdmin)
                     {
                         Log.Information("User did not choose to continue without administrator privileges.");
+                        Shutdown();
+                        return;
+                    }
+
+                    // Пользователь остался без прав — снова становимся единственным экземпляром.
+                    if (_singleInstance is not null && !_singleInstance.TryAcquire(timeoutMs: 300))
+                    {
+                        Log.Warning("FluxRoute уже запущен другим экземпляром — завершаемся.");
                         Shutdown();
                         return;
                     }
@@ -166,6 +249,16 @@ public partial class App : Application
             if (onboardingCompletedNow && mainWindow.DataContext is MainViewModel mainViewModel)
                 _ = mainViewModel.RunInitialProfileCheckAsync();
 
+            // Автозапуск без прав: вместо модального запроса UAC пишем понятное сообщение в журнал (issue #103).
+            if (_adminStartupNotice is { } startupNotice)
+            {
+                _adminStartupNotice = null;
+                ReportStartupNotice(startupNotice, "⚠️ Запуск без прав администратора");
+            }
+
+            // Сбой восстановления DoH, если фоновая попытка успела завершиться до создания окна (issue #90, #105).
+            ReportDohRecoveryNotice();
+
             if (TrayPopupService.IsPreviewRequested())
             {
                 mainWindow.Hide();
@@ -188,6 +281,229 @@ public partial class App : Application
         }
     }
 
+    /// <summary>
+    /// Останавливает хост приложения и освобождает ресурсы асинхронно.
+    ///
+    /// ═══ Ревью 2: вызывается ИЗ ПУТЕЙ ЗАВЕРШЕНИЯ до <c>Application.Shutdown()</c>, поэтому
+    /// синхронное ожидание (<c>GetAwaiter().GetResult()</c>) в <see cref="OnExit"/> больше не нужно —
+    /// оно запрещено правилами AGENTS (02-ASYNC). Мьютекс единственного экземпляра освобождается
+    /// последним, уже после остановки сервисов.
+    /// ═══
+    /// </summary>
+    public async Task StopHostAsync()
+    {
+        var host = _host;
+        if (host is null || _hostStopped)
+            return;
+
+        _hostStopped = true;
+        _host = null;
+
+        // ═══ Ревью 3–4: единая последовательность «отменить фоновые операции → остановить хост →
+        // освободить единственный экземпляр». Компонент общий с аварийной веткой OnExit. ═══
+        var coordinator = new Core.Helpers.ApplicationShutdownCoordinator(
+            StopBackgroundOperationsAsync,
+            async () =>
+            {
+                Log.Information("Stopping FluxRoute application host.");
+                await host.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            },
+            ReleaseSingleInstance,
+            ex => Log.Error(ex, "FluxRoute application host stopped with errors."));
+
+        await coordinator.RunAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Создаёт координатор завершения для аварийной ветки <see cref="OnExit"/>: тот же порядок
+    /// «фоновые операции → хост → освобождение экземпляра».
+    /// </summary>
+    private Core.Helpers.ApplicationShutdownCoordinator CreateShutdownCoordinator(
+        Func<string, TimeSpan, Task> stopHostAsync,
+        Action<Exception> onError) =>
+        new(
+            StopBackgroundOperationsAsync,
+            () => stopHostAsync("FluxRoute application host", TimeSpan.FromSeconds(5)),
+            ReleaseSingleInstance,
+            onError);
+
+    /// <summary>
+    /// Отменяет фоновые операции приложения (восстановление DoH) и ограниченно ждёт их завершения,
+    /// чтобы они не меняли состояние после освобождения мьютекса (ревью 3).
+    /// </summary>
+    private async Task StopBackgroundOperationsAsync()
+    {
+        try
+        {
+            if (!_lifetimeCts.IsCancellationRequested)
+                await _lifetimeCts.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Токен уже освобождён при завершении.
+        }
+
+        var recovery = _dohRecoveryTask;
+        if (recovery is null)
+            return;
+
+        try
+        {
+            // Восстановление DoH ограничено по времени внутри самого сервиса; здесь не блокируем поток.
+            await recovery.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            Log.Warning("Восстановление DoH при старте не завершилось за 3 с — продолжаем выход.");
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Log.Warning(ex, "Ошибка ожидания фонового восстановления DoH при завершении.");
+        }
+    }
+
+    /// <summary>
+    /// Применяет отложенные обновления файлов движка и сообщает результат в журнал.
+    /// </summary>
+    private static void ApplyPendingEngineUpdates()
+    {
+        try
+        {
+            var engineDirectory = Core.Services.OwnedProcessPolicy.GetEngineDirectory(AppContext.BaseDirectory);
+            if (Core.Services.PendingFileUpdates.Read(engineDirectory).Count == 0)
+                return;
+
+            var result = Core.Services.PendingFileUpdates.Apply(engineDirectory);
+
+            if (result.Applied > 0)
+                Log.Information("Применено отложенных файлов движка: {Count}.", result.Applied);
+
+            if (result.Remaining.Count > 0)
+            {
+                Log.Warning("Файлы движка всё ещё заняты ({Files}); повторим при следующем запуске.",
+                    string.Join(", ", result.Remaining));
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Log.Warning(ex, "Не удалось применить отложенные файлы движка.");
+        }
+    }
+
+    /// <summary>Освобождение мьютекса единственного экземпляра с записью ошибок (для тестов и вызовов извне).</summary>
+    internal void ReleaseSingleInstanceForTests() => ReleaseSingleInstance();
+
+    /// <summary>
+    /// Готовит приложение к завершению: останавливает хост и отпускает мьютекс единственного экземпляра.
+    /// Вызывается из путей выхода перед <c>Application.Shutdown()</c>.
+    /// </summary>
+    public static Task PrepareShutdownAsync() =>
+        Current is App app ? app.StopHostAsync() : Task.CompletedTask;
+
+    /// <summary>Освобождает мьютекс единственного экземпляра (идемпотентно).</summary>
+    private void ReleaseSingleInstance()
+    {
+        _singleInstance?.Dispose();
+        _singleInstance = null;
+    }
+
+    /// <summary>
+    /// Второй экземпляр попросил показать окно: разворачиваем и активируем главное окно
+    /// вместо запуска дублирующего процесса (issue #103).
+    /// </summary>
+    private void OnActivationRequested(object? sender, EventArgs e)
+    {
+        var dispatcher = Dispatcher;
+        if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+            return;
+
+        dispatcher.BeginInvoke(new Action(() =>
+        {
+            try
+            {
+                if (MainWindow is null)
+                    return;
+
+                if (!MainWindow.IsVisible)
+                    MainWindow.Show();
+
+                if (MainWindow.WindowState == WindowState.Minimized)
+                    MainWindow.WindowState = WindowState.Normal;
+
+                MainWindow.ShowInTaskbar = true;
+                MainWindow.Activate();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Log.Warning(ex, "Не удалось показать окно по запросу второго экземпляра.");
+            }
+        }));
+    }
+
+    /// <summary>
+    /// Показывает сообщение о проблеме старта в журнале главного окна (окно уже создано).
+    /// </summary>
+    private void ReportStartupNotice(string message, string recentLogMessage)
+    {
+        if (MainWindow?.DataContext is MainViewModel viewModel)
+            viewModel.ReportStartupNotice(message, recentLogMessage);
+        else
+            Log.Information("Сообщение журнала, показанное до создания окна: {Message}", message);
+    }
+
+    /// <summary>
+    /// Фоновое восстановление незавершённой DoH-операции (issue #90, #105).
+    /// Результат попадает в журнал главного окна — запуск приложения от него не зависит.
+    /// </summary>
+    private async Task RecoverPendingDohOperationAsync(CancellationToken ct)
+    {
+        try
+        {
+            var recovery = _host!.Services.GetRequiredService<IDohStartupRecovery>();
+            var result = await recovery.RecoverAsync(ct).ConfigureAwait(false);
+
+            if (result.Recovered)
+            {
+                if (result.Message is { } successMessage)
+                    Log.Information("DoH startup recovery: {Message}", successMessage);
+                return;
+            }
+
+            var message = result.Message
+                ?? "Не удалось восстановить незавершённую операцию DoH.";
+            Log.Warning("DoH startup recovery failed: {Message}", message);
+            _dohRecoveryNotice = message;
+            ReportDohRecoveryNotice();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Восстановление DoH не должно влиять на запуск приложения.
+            Log.Warning(ex, "Неожиданная ошибка восстановления DoH при старте.");
+        }
+    }
+
+    /// <summary>
+    /// Показывает сообщение о сбое восстановления DoH в журнале главного окна (если оно уже создано).
+    /// </summary>
+    private void ReportDohRecoveryNotice()    {
+        if (_dohRecoveryNotice is not { } notice || MainWindow?.DataContext is not MainViewModel viewModel)
+            return;
+
+        _dohRecoveryNotice = null;
+        var dispatcher = Dispatcher;
+        if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+            return;
+
+        dispatcher.BeginInvoke(new Action(() =>
+            viewModel.ReportStartupNotice(notice, "⚠️ Незавершённая операция DoH не восстановлена")));
+    }
+
+    /// <summary>
+    /// Признак запуска из автозапуска: и Планировщик задач, и ветка Run передают «--minimized».
+    /// </summary>
+    private static bool IsAutostartLaunch(string[] arguments) =>
+        arguments.Contains(AdminStartupPolicy.AutostartArgument, StringComparer.OrdinalIgnoreCase);
+
     private static void TrySaveAdminSettings(ISettingsService settingsService, AppSettings settings)
     {
         try
@@ -206,11 +522,42 @@ public partial class App : Application
     {
         try
         {
-            if (_host is not null)
+            var host = _host;
+            if (host is not null && !_hostStopped)
             {
-                Log.Information("Stopping FluxRoute application host.");
-                _host.StopAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
-                _host.Dispose();
+                // ═══ Ревью 3: путь завершения без предварительной остановки (завершение сеанса,
+                // аварийный выход). Хост останавливается в фоне без блокировки UI-потока (AGENTS 02-ASYNC),
+                // а мьютекс единственного экземпляра освобождается ТОЛЬКО после полной остановки хоста,
+                // иначе новая копия приложения могла бы занять место ещё работающей. ═══
+                Log.Warning("Application exit without prior host stop — stopping host in background.");
+                _host = null;
+                _hostStopped = true;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        // ═══ Ревью 4: та же последовательность, что и в штатном пути (фоновые операции
+                        // → хост → освобождение экземпляра), и освобождение не привязано к потоку. ═══
+                        var coordinator = CreateShutdownCoordinator(
+                            (_, timeout) => host.StopAsync(timeout),
+                            ex => Log.Error(ex, "Фоновая остановка хоста завершилась ошибкой."));
+
+                        await coordinator.RunAsync().ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error(ex, "Аварийное завершение приложения завершилось ошибкой.");
+                    }
+                    finally
+                    {
+                        try { host.Dispose(); } catch { }
+                    }
+                });
+            }
+            else if (host is null)
+            {
+                // Хост уже остановлен (асинхронный путь завершения) — мьютекс к этому моменту свободен.
+                ReleaseSingleInstance();
             }
         }
         catch (Exception ex)
@@ -290,6 +637,14 @@ public partial class App : Application
         })
         .AddStandardResilienceHandler();
 
+        // Named HttpClient для загрузки модов с GitHub (архивы, поэтому таймаут больше)
+        services.AddHttpClient(FluxRoute.Core.Services.HttpClientNames.Mods, client =>
+        {
+            client.Timeout = TimeSpan.FromSeconds(60);
+            client.DefaultRequestHeaders.Add("User-Agent", "FluxRoute-Mods");
+        })
+        .AddStandardResilienceHandler();
+
         // Named HttpClient для проверки связности (оркестратор)
         services.AddHttpClient(FluxRoute.Core.Services.HttpClientNames.Connectivity, client =>
         {
@@ -307,7 +662,7 @@ public partial class App : Application
         services.AddHttpClient(FluxRoute.Core.Services.HttpClientNames.Doh, client =>
         {
             client.Timeout = TimeSpan.FromSeconds(8);
-            client.DefaultRequestHeaders.Add("User-Agent", "FluxRoute-DoH/1.7");
+            client.DefaultRequestHeaders.Add("User-Agent", $"FluxRoute-DoH/{AppVersionText}");
         })
         .AddStandardResilienceHandler(options =>
         {
@@ -350,7 +705,16 @@ public partial class App : Application
             };
             // ═══════════════════════════════════════════════════════════════
 
-            return new UpdaterService(factory, logger, getVersionMirrors);
+            // ═══ v1.7.2 (ревью #100): состояние драйвера WinDivert проверяется перед заменой файлов движка ═══
+            var winDivertInspector = sp.GetRequiredService<IWinDivertStateInspector>();
+            var updaterService = new UpdaterService(factory, logger, getVersionMirrors, winDivertInspector);
+
+            // ═══ Ревью 3: версии движка вне доверенного списка принимаются только с явного согласия. ═══
+            var settingsService = sp.GetRequiredService<ISettingsService>();
+            updaterService.SetAllowUnlistedEngineVersionsProvider(
+                () => settingsService.Load().EngineUpdatesAllowUnlistedVersions);
+
+            return updaterService;
         });
         services.AddSingleton<IAppUpdaterService, AppUpdaterService>();
         services.AddSingleton<IConnectivityChecker, ConnectivityChecker>();
@@ -369,7 +733,10 @@ public partial class App : Application
             var logger = sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<ModManager>>();
             var modsPath = Path.Combine(AppContext.BaseDirectory, "mods");
             var enginePath = Path.Combine(AppContext.BaseDirectory, "engine");
-            return new ModManager(modsPath, logger, enginePath);
+
+            // ═══ Ревью 3: ModManager получает клиент из DI (фабрика ниже), а не создаёт HttpClient сам. ═══
+            var factory = sp.GetRequiredService<IHttpClientFactory>();
+            return new ModManager(modsPath, logger, enginePath, factory);
         });
         services.AddSingleton<ModsViewModel>();
 
@@ -405,10 +772,13 @@ public partial class App : Application
         services.AddSingleton<INetworkTrafficCounterSource, NetworkInterfaceTrafficCounterSource>();
         services.AddSingleton<INetworkTrafficMonitor, NetworkTrafficMonitor>();
 
-        services.AddSingleton<IZapret2ProcessHost, Zapret2ProcessHost>();
-        services.AddSingleton<IZapret2DiagnosticsService, Zapret2DiagnosticsService>();
+        services.AddSingleton<IZapret2ProcessHost, Zapret2ProcessHost>();        services.AddSingleton<IZapret2DiagnosticsService, Zapret2DiagnosticsService>();
         services.AddSingleton<IZapret2StatusService, Zapret2StatusService>();
         services.AddSingleton<IZapret2RecoveryService, Zapret2RecoveryService>();
+        // ═══ v1.7.2: состояние службы драйвера WinDivert для разбора мгновенного выхода winws (issue #100) ═══
+        services.AddSingleton<IWinDivertStateInspector, WinDivertStateInspector>();
+        // ═══ Ревью 3: проверка подписи манифеста релиза (GPG) ═══
+        services.AddSingleton<GpgSignatureVerifier>();
 
         // ═══ v1.7.0: НОВОЕ — сервис исключений антивируса ═══
         services.AddSingleton<IAntivirusExclusionService, AntivirusExclusionService>();
@@ -434,7 +804,7 @@ public partial class App : Application
             var zapret2Status = sp.GetRequiredService<IZapret2StatusService>();
             var zapret2Diagnostics = sp.GetRequiredService<IZapret2DiagnosticsService>();
             var zapret2Recovery = sp.GetRequiredService<IZapret2RecoveryService>();
-            var modsViewModel = sp.GetRequiredService<ModsViewModel>();
+            var winDivertStateInspector = sp.GetRequiredService<IWinDivertStateInspector>();            var modsViewModel = sp.GetRequiredService<ModsViewModel>();
             var doh = sp.GetRequiredService<DohViewModel>();
 
             return new MainViewModel(
@@ -458,7 +828,8 @@ public partial class App : Application
                 antivirusExclusion,
                 zapret2Status,
                 zapret2Diagnostics,
-                zapret2Recovery);
+                zapret2Recovery,
+                winDivertStateInspector);
         });
         services.AddSingleton<ITrayPopupService, TrayPopupService>();
         services.AddSingleton<TrayIconService>();
@@ -487,6 +858,14 @@ public partial class App : Application
                 outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {SourceContext} {Message:lj}{NewLine}{Exception}");
     }
 
+    /// <summary>
+    /// Версия приложения для клиентских User-Agent: берётся из сборки, чтобы строки не устаревали
+    /// при релизах (ревью 2).
+    /// </summary>
+    private static string AppVersionText { get; } =
+        (System.Reflection.Assembly.GetEntryAssembly() ?? System.Reflection.Assembly.GetExecutingAssembly())
+        .GetName().Version?.ToString(3) ?? "0.0.0";
+
     private static bool IsRunningAsAdmin()
     {
         using var identity = WindowsIdentity.GetCurrent();
@@ -498,8 +877,7 @@ public partial class App : Application
     {
         try
         {
-            var exePath = Environment.ProcessPath
-                ?? System.Reflection.Assembly.GetEntryAssembly()?.Location;
+            var exePath = Core.Helpers.AppPathResolver.TryGetExecutablePath();
             if (exePath is null)
                 return false;
 

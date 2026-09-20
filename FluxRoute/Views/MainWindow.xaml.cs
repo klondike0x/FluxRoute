@@ -77,7 +77,8 @@ public partial class MainWindow : Window
             materializer,
             httpClientFactory,
             taskScheduler: new TaskSchedulerService(),
-            trayIcon: null);
+            // ═══ Ревью 3: зависимости обязательны — design-time фабрика передаёт их явно. ═══
+            winDivertStateInspector: new WinDivertStateInspector(new ProcessRunner()));
     }
 
     public MainWindow(MainViewModel viewModel, TrayIconService trayIcon, ILogger<MainWindow>? logger = null)
@@ -227,10 +228,17 @@ public partial class MainWindow : Window
         if (_vm.IsRunning)
         {
             _vm.StopCommand.Execute(null);
-            _ = Task.Delay(800).ContinueWith(_ =>
-            {
-                Dispatcher.Invoke(() => _vm.StartCommand.Execute(null));
-            }, TaskScheduler.Default);
+            _ = Task.Delay(800).ContinueWith(
+                _ => Dispatcher.InvokeAsync(() =>
+                {
+                    // ═══ Ревью 4: без блокирующего Invoke и без запуска при завершении приложения:
+                    // отложенный callback не должен поднимать защиту после Cleanup(). ═══
+                    if (_vm.IsShuttingDown)
+                        return;
+
+                    _vm.StartCommand.Execute(null);
+                }),
+                TaskScheduler.Default);
         }
     }
 
@@ -249,7 +257,27 @@ public partial class MainWindow : Window
             return;
 
         _isClosingConfirmed = true;
-        Close();
+
+        // ═══ Ревью 3: окно закрывается только после полной остановки хоста, сервисов и освобождения
+        // мьютекса единственного экземпляра (см. ShutdownAfterConfirmationAsync). ═══
+        _ = ShutdownAfterConfirmationAsync();
+    }
+
+    /// <summary>
+    /// Последовательное завершение: сначала останавливаются хост и сервисы (и только затем
+    /// освобождается мьютекс единственного экземпляра), после чего приложение закрывается.
+    /// </summary>
+    private async Task ShutdownAfterConfirmationAsync()
+    {
+        try
+        {
+            await _vm.ConfirmCloseAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogError(ex, "Ошибка последовательного завершения приложения.");
+            System.Windows.Application.Current?.Shutdown();
+        }
     }
 
     protected override void OnStateChanged(EventArgs e)
@@ -301,14 +329,9 @@ public partial class MainWindow : Window
                 _isClosingConfirmed = true;
                 _logger?.LogInformation("User confirmed FluxRoute shutdown from main window.");
 
-                if (!Dispatcher.HasShutdownStarted)
-                {
-                    Dispatcher.BeginInvoke(Close);
-                }
-                else
-                {
-                    Close();
-                }
+                // ═══ Ревью 3: запускаем последовательное завершение вместо немедленного Close():
+                // иначе новая копия приложения могла стартовать до остановки старой. ═══
+                _ = ShutdownAfterConfirmationAsync();
             }
 
             return;
@@ -320,14 +343,15 @@ public partial class MainWindow : Window
         if (_vm.IsRunning)
             _vm.StopCommand.Execute(null);
 
-        // Останавливаем TG WS Proxy
-        _vm.StopTgProxyOnExit();
+        // TG WS Proxy останавливается в асинхронном пути завершения (ConfirmCloseAsync),
+        // который дожидается draining сессий (ревью 4).
 
         // Очищаем ресурсы ViewModel (останавливаем оркестратор и таймеры)
         _vm.Cleanup();
 
-        // Принудительно завершаем winws.exe и WinDivert
-        ForceKillProcesses();
+        // Завершаем только СВОИ процессы защиты (профиль FluxRoute + драйвер WinDivert):
+        // глобальный taskkill мог убить winws.exe другого приложения (ревью 3).
+        _vm.KillOwnedProtectionProcesses();
 
         _trayIcon.ShowRequested -= OnTrayShowRequested;
         _trayIcon.ExitRequested -= OnTrayExitRequested;
@@ -536,26 +560,15 @@ public partial class MainWindow : Window
     private void TitleBar_CloseRequested(object sender, System.Windows.RoutedEventArgs e)
         => Close();
 
-    private static void ForceKillProcesses()
+    /// <summary>
+    /// Останавливает службу драйвера WinDivert на завершении приложения.
+    ///
+    /// ═══ Ревью 3: глобальное завершение процессов <c>winws.exe</c> убрано — оно могло убить
+    /// движок другого приложения. Свои процессы завершает <c>MainViewModel.KillOwnedProtectionProcesses</c>
+    /// (только отслеживаемые PID и winws из каталога движка FluxRoute). ═══
+    /// </summary>
+    private static void StopWinDivertDriverService()
     {
-        try
-        {
-            foreach (var p in Process.GetProcessesByName("winws"))
-            {
-                try
-                {
-                    p.Kill(entireProcessTree: true);
-                    p.WaitForExit(3000);
-                }
-                catch
-                {
-                }
-            }
-        }
-        catch
-        {
-        }
-
         try
         {
             var psi = new ProcessStartInfo
