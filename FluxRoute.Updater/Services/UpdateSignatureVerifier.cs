@@ -98,10 +98,30 @@ public static class UpdateSignaturePolicy
 }
 
 /// <summary>
+/// Проверка подписи манифеста релиза. Интерфейс позволяет подменить реализацию в тестах
+/// (например, чтобы проверить, что подпись проверяется по тому же файлу, что и хеш пакета).
+/// </summary>
+public interface ISignatureVerifier
+{
+    /// <summary>Путь к gpg.exe в текущем окружении (null, если его нет).</summary>
+    string? GpgPath { get; }
+
+    /// <summary>Отвечает ли найденный gpg на <c>--version</c>.</summary>
+    Task<bool> IsUsableAsync(CancellationToken ct = default);
+
+    /// <summary>Проверяет подпись указанного манифеста.</summary>
+    Task<SignatureVerificationResult> VerifyAsync(
+        string manifestPath,
+        string signaturePath,
+        string publicKeyPath,
+        CancellationToken ct = default);
+}
+
+/// <summary>
 /// Проверяет detached-подпись манифеста через <c>gpg.exe</c> в изолированном временном keyring'е.
 /// Внешний процесс запускается через <see cref="IProcessRunner"/> (DI), поэтому логика тестируема.
 /// </summary>
-public sealed class GpgSignatureVerifier
+public sealed class GpgSignatureVerifier : ISignatureVerifier
 {
     private readonly IProcessRunner _processRunner;
     private readonly Func<string?> _gpgPathProvider;

@@ -62,9 +62,9 @@ public class AppUpdaterService : IAppUpdaterService
     private (AppUpdateInfo? update, string? error) _cachedResult;
     private DateTime _cacheExpiresAt = DateTime.MinValue;
 
-    private readonly GpgSignatureVerifier _signatureVerifier;
+    private readonly ISignatureVerifier _signatureVerifier;
 
-    public AppUpdaterService(IHttpClientFactory httpClientFactory, GpgSignatureVerifier? signatureVerifier = null)
+    public AppUpdaterService(IHttpClientFactory httpClientFactory, ISignatureVerifier? signatureVerifier = null)
     {
         _httpClientFactory = httpClientFactory;
 
@@ -421,7 +421,7 @@ public class AppUpdaterService : IAppUpdaterService
             return skipped;
         }
 
-        var signaturePath = Path.Combine(Path.GetTempPath(), UpdateSignaturePolicy.SignatureFileName);
+        var signaturePath = Path.Combine(Path.GetDirectoryName(manifestPath) ?? Path.GetTempPath(), UpdateSignaturePolicy.SignatureFileName);
 
         try
         {
@@ -499,10 +499,13 @@ public class AppUpdaterService : IAppUpdaterService
         var tagName = string.IsNullOrWhiteSpace(update.TagName) ? $"v{update.Version}" : update.TagName.Trim();
         var manifestUrl = UpdateIntegrityPolicy.BuildManifestUrl(tagName);
 
-        // ═══ Ревью 4: манифест скачивается ОДИН раз; и хеш пакета, и GPG-подпись проверяются
-        // по одному и тому же файлу — иначе подписанный манифест мог не совпадать с тем,
-        // по которому принимался пакет. ═══
-        var manifestPath = Path.Combine(Path.GetTempPath(), UpdateIntegrityPolicy.ManifestFileName);
+        // ═══ Ревью 4–5: манифест скачивается ОДИН раз в приватный уникальный каталог, и хеш пакета,
+        // и GPG-подпись проверяются по одному и тому же файлу; после проверки подписи хеш манифеста
+        // перепроверяется, поэтому подмена файла в промежутке обнаруживается (TOCTOU). ═══
+        using var workspace = new UpdateManifestWorkspace
+        {
+        };
+        var manifestPath = workspace.ManifestPath;
 
         try
         {
@@ -528,11 +531,24 @@ public class AppUpdaterService : IAppUpdaterService
 
             onProgress("✅ Хеш пакета совпал с SHA256SUMS.txt релиза");
 
+            var manifestHashBefore = UpdateIntegrityPolicy.ComputeFileHash(manifestPath);
+
             // Подпись проверяется по ЭТОМУ ЖЕ файлу манифеста.
             var signature = await VerifyManifestSignatureAsync(manifestPath, tagName, onProgress, ct)
                 .ConfigureAwait(false);
             if (!signature.AllowsInstallation)
                 return (false, signature.Reason);
+
+            // ═══ Ревью 5: тот же ли манифест остался после проверки подписи. ═══
+            if (signature.Verified && !string.Equals(
+                    manifestHashBefore,
+                    UpdateIntegrityPolicy.ComputeFileHash(manifestPath),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return (false,
+                    "Манифест релиза изменился во время проверки подписи — обновление не применено. "
+                    + "Скачайте релиз вручную со страницы Releases.");
+            }
 
             return (true, null);
         }
@@ -545,10 +561,6 @@ public class AppUpdaterService : IAppUpdaterService
             return (false,
                 $"Не удалось проверить целостность обновления ({ex.Message}) — обновление не применено. "
                 + "Скачайте релиз вручную со страницы Releases.");
-        }
-        finally
-        {
-            TryDeleteFile(manifestPath);
         }
     }
 

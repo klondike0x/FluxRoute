@@ -153,8 +153,11 @@ public static class UpdateElevationPolicy
                 }
             };
             query.Start();
-            var output = query.StandardOutput.ReadToEnd();
-            if (!query.WaitForExit(5000))
+            // ═══ Ревью 5: сначала ограниченное ожидание, и только затем чтение уже закрытого потока —
+            // блокирующего чтения вывода живого процесса нет (AGENTS 02-ASYNC). ═══
+            var exited = query.WaitForExit(5000);
+            var output = exited ? query.StandardOutput.ReadToEnd() : string.Empty;
+            if (!exited)
             {
                 try { query.Kill(entireProcessTree: true); } catch { }
                 return true;

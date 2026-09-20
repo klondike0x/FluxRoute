@@ -179,8 +179,9 @@ public sealed partial class ServiceViewModel : ObservableObject
                 }
             };
             sc.Start();
-            var output = sc.StandardOutput.ReadToEnd();
-            sc.WaitForExit(3000);
+            // ═══ Ревью 5: ожидание с таймаутом, затем чтение закрытого потока (без блокирующего чтения). ═══
+            var exited = sc.WaitForExit(3000);
+            var output = exited ? sc.StandardOutput.ReadToEnd() : string.Empty;
             if (output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
                 ZapretServiceStatus = "✅ Запущена";
             else if (output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase))
@@ -408,13 +409,25 @@ public sealed partial class ServiceViewModel : ObservableObject
     {
         if (!CustomDialog.Show(
             "⚠️ Подтверждение остановки",
-            "Вы действительно хотите принудительно остановить службу zapret?\nВсе активные соединения через zapret будут прерваны.",
+            "Принудительно остановить защиту?\n\n"
+            + "• Завершатся только процессы движка FluxRoute из каталога установки;\n"
+            + "• служба zapret будет остановлена, если она установлена;\n"
+            + "• общий драйвер WinDivert будет выгружен — если его используют другие программы "
+            + "обхода DPI (например, отдельная установка zapret), они перестанут работать до повторного запуска.\n\n"
+            + "Все активные соединения через защиту будут прерваны.",
             "Остановить", "Отмена", isDanger: true)) return;
 
-        AddLog("⏹ Принудительная остановка службы zapret...");
+        AddLog("⏹ Принудительная остановка защиты...");
         try
         {
-            var commands = "net stop zapret >nul 2>&1 & taskkill /IM winws.exe /F >nul 2>&1 & net stop WinDivert >nul 2>&1 & echo Done & timeout /t 2";
+            // ═══ Ревью 4–5: глобальный taskkill /IM winws.exe заменён завершением только своих
+            // процессов движка. Остановка службы zapret и общего драйвера WinDivert остаётся, но это
+            // явное действие пользователя, и диалог предупреждает о последствиях для других программ. ═══
+            var ownedKill = OwnedProcessPolicy.BuildOwnedKillPowerShellCommand(
+                OwnedProcessPolicy.GetEngineDirectory(EngineDir));
+            var commands = "net stop zapret >nul 2>&1 & "
+                + $"powershell -NoProfile -ExecutionPolicy Bypass -Command \"{ownedKill}\" & "
+                + "net stop WinDivert >nul 2>&1 & echo Done & timeout /t 2";
             Process.Start(new ProcessStartInfo
             {
                 FileName = "cmd.exe",
@@ -423,7 +436,7 @@ public sealed partial class ServiceViewModel : ObservableObject
                 Verb = "runas",
                 CreateNoWindow = false
             });
-            AddLog("✅ Команды остановки отправлены");
+            AddLog("✅ Команды остановки отправлены (свои процессы движка; служба zapret и общий драйвер WinDivert — по подтверждению пользователя)");
             _ = Task.Delay(3000).ContinueWith(_ =>
                 Application.Current.Dispatcher.InvokeAsync(Refresh));
         }

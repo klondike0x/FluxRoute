@@ -50,8 +50,50 @@ public partial class MainViewModel : ObservableObject
         }
 
         IsApplicationShutdownRequested = true;
+
+        // ═══ Ревью 5: единственная точка входа для всех путей завершения (кнопка, трей, обновление
+        // приложения). Раньше путь обновления (UpdatesViewModel) завершал процесс без остановки
+        // TG-прокси, поэтому сессии не дожидались draining. ═══
+        BeginShutdownSequence();
         return outcome;
     }
+
+    /// <summary>
+    /// Запускает последовательное завершение: TG-прокси с draining → остановка хоста → освобождение
+    /// единственного экземпляра → закрытие приложения. Повторные вызовы игнорируются.
+    /// </summary>
+    public void BeginShutdownSequence()
+    {
+        if (Interlocked.Exchange(ref _shutdownSequenceStarted, 1) == 1)
+            return;
+
+        _ = ShutdownApplicationAsync();
+    }
+
+    private async Task ShutdownApplicationAsync()
+    {
+        try
+        {
+            await StopTgProxyOnExitAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AddTgProxyLog($"⚠ Ошибка остановки TG-прокси при выходе: {ex.Message}");
+        }
+
+        try
+        {
+            await App.PrepareShutdownAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Logs.Add($"⚠️ Ошибка остановки хоста при выходе: {ex.Message}");
+        }
+
+        Application.Current?.Shutdown();
+    }
+
+    private int _shutdownSequenceStarted;
 
     /// <summary>
     /// Сохраняет незаписанные правки хостлистов перед программным завершением. Путь обновления может
@@ -529,12 +571,11 @@ public partial class MainViewModel : ObservableObject
                 isDanger: true)
             && Hostlists.TryLeave())
         {
+            // ═══ Ревью 2–5: асинхронно останавливаем TG-прокси и хост (без блокировки UI-потока),
+            // и только затем завершаем приложение. ═══
             RequestApplicationShutdown();
 
-            // ═══ Ревью 2: сначала асинхронно останавливаем хост (без блокировки UI-потока),
-            // и только затем завершаем приложение. ═══
-            await App.PrepareShutdownAsync().ConfigureAwait(true);
-            Application.Current.Shutdown();
+            await ShutdownApplicationAsync().ConfigureAwait(true);
         }
     }
 
@@ -547,14 +588,11 @@ public partial class MainViewModel : ObservableObject
     /// </summary>
     public async Task ConfirmCloseAsync()
     {
+        // Последовательность завершения общая для всех путей: TG-прокси (draining) → хост →
+        // освобождение единственного экземпляра → закрытие приложения (ревью 4–5).
         RequestApplicationShutdown();
 
-        // ═══ Ревью 4: TG-прокси останавливается ДО освобождения ресурсов и дожидается завершения
-        // активных сессий (draining): иначе сессии продолжали работать с уже освобождённым resolver'ом. ═══
-        await StopTgProxyOnExitAsync().ConfigureAwait(true);
-
-        await App.PrepareShutdownAsync().ConfigureAwait(true);
-        Application.Current.Shutdown();
+        await ShutdownApplicationAsync().ConfigureAwait(true);
     }
 
     /// <summary>Признак того, что приложение завершается (запуск защиты после этого запрещён).</summary>
@@ -1209,6 +1247,16 @@ public partial class MainViewModel : ObservableObject
                     // Задачу создать не удалось (обычно нет прав) — запись в ветке Run оставляем,
                     // иначе пользователь остался бы вовсе без автозапуска.
                     Logs.Add($"❌ Не удалось настроить автозапуск с правами: {createResult.Error}");
+                    AddToRecentLogs("⚠️ Автозапуск с правами не настроен");
+
+                    // ═══ Ревью 5: не оставляем ситуацию «пользователь выбрал права, а на входе
+                    // снова UAC». Сообщаем, что останется обычный автозапуск, и как это исправить. ═══
+                    ReportStartupNotice(
+                        "Автозапуск с правами администратора не настроен: не удалось создать задачу Планировщика "
+                        + "(нужны права администратора). При входе в систему FluxRoute запустится без прав — "
+                        + "включите «Использовать планировщик для автозапуска» или запустите приложение один раз "
+                        + "от имени администратора.",
+                        "⚠️ Автозапуск с правами не настроен — нужны права администратора");
                     return;
                 }
 
@@ -1357,6 +1405,10 @@ public partial class MainViewModel : ObservableObject
         _winDivertInspector = winDivertStateInspector;
 
         _settingsService = settingsService;
+
+        // ═══ Ревью 5: аварийный путь (App.OnExit без предварительной остановки) тоже должен
+        // останавливать TG-прокси с draining, но у App нет доступа к ViewModel. ═══
+        App.ShutdownPreparationHook = StopTgProxyOnExitAsync;
         _updater = updaterService;
         _connectivity = connectivity;
         _appUpdater = appUpdaterService;

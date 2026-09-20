@@ -560,30 +560,9 @@ public partial class MainWindow : Window
     private void TitleBar_CloseRequested(object sender, System.Windows.RoutedEventArgs e)
         => Close();
 
-    /// <summary>
-    /// Останавливает службу драйвера WinDivert на завершении приложения.
-    ///
-    /// ═══ Ревью 3: глобальное завершение процессов <c>winws.exe</c> убрано — оно могло убить
-    /// движок другого приложения. Свои процессы завершает <c>MainViewModel.KillOwnedProtectionProcesses</c>
-    /// (только отслеживаемые PID и winws из каталога движка FluxRoute). ═══
-    /// </summary>
-    private static void StopWinDivertDriverService()
-    {
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "cmd.exe",
-                Arguments = "/c taskkill /IM winws.exe /F >nul 2>&1 & net stop WinDivert >nul 2>&1",
-                CreateNoWindow = true,
-                UseShellExecute = false
-            };
-            Process.Start(psi)?.WaitForExit(5000);
-        }
-        catch
-        {
-        }
-    }
+    // ═══ Ревью 4–5: на завершении приложения чужие процессы и общая служба драйвера WinDivert
+    // не затрагиваются. Свои процессы движка завершает MainViewModel.KillOwnedProtectionProcesses
+    // (только отслеживаемые PID и winws из каталога движка FluxRoute). ═══
 
     private void UnifiedLogEntries_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {

@@ -5,7 +5,11 @@ namespace FluxRoute.Core.Services;
 /// <summary>Итог применения отложенных файлов обновления.</summary>
 /// <param name="Applied">Сколько файлов удалось заменить.</param>
 /// <param name="Remaining">Файлы, которые всё ещё заняты и остаются отложенными.</param>
-public sealed record PendingFilesResult(int Applied, IReadOnlyList<string> Remaining);
+/// <param name="Rejected">Записи, отклонённые проверкой пути (выход за пределы каталога движка и т.п.).</param>
+public sealed record PendingFilesResult(
+    int Applied,
+    IReadOnlyList<string> Remaining,
+    IReadOnlyList<string> Rejected = null!);
 
 /// <summary>
 /// Отложенная замена файлов движка (ревью 4).
@@ -73,6 +77,74 @@ public static class PendingFileUpdates
     }
 
     /// <summary>
+    /// Проверяет относительный путь из маркера: он должен оставаться внутри каталога движка.
+    /// Отклоняются абсолютные и корневые пути, переходы через <c>..</c>, буквы диска,
+    /// недопустимые символы, символические ссылки и жёсткие ссылки (ревью 5).
+    /// </summary>
+    public static bool IsSafeRelativePath(string engineDirectory, string? relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(engineDirectory) || string.IsNullOrWhiteSpace(relativePath))
+            return false;
+
+        var candidate = relativePath.Trim();
+
+        if (Path.IsPathRooted(candidate) || candidate.Contains(':', StringComparison.Ordinal))
+            return false;
+
+        if (candidate.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+            return false;
+
+        var engineRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(engineDirectory));
+        string full;
+
+        try
+        {
+            full = Path.GetFullPath(Path.Combine(engineRoot, candidate));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return false;
+        }
+
+        var prefix = engineRoot + Path.DirectorySeparatorChar;
+        if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // Символические и жёсткие ссылки: замена файла по такой ссылке увела бы запись за пределы engine/.
+        if (HasReparsePoint(engineRoot, full))
+            return false;
+
+        return true;
+    }
+
+    private static bool HasReparsePoint(string engineRoot, string fullPath)
+    {
+        try
+        {
+            var current = engineRoot;
+
+            foreach (var segment in Path.GetRelativePath(engineRoot, fullPath).Split(Path.DirectorySeparatorChar))
+            {
+                current = Path.Combine(current, segment);
+
+                if (!File.Exists(current) && !Directory.Exists(current))
+                    continue;
+
+                var attributes = File.GetAttributes(current);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    return true;
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Не удалось прочитать атрибуты — считаем путь небезопасным.
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Применяет отложенные файлы: заменяет занятые ранее файлы, если они уже свободны.
     /// Возвращает число применённых файлов и список оставшихся.
     /// </summary>
@@ -86,9 +158,17 @@ public static class PendingFileUpdates
 
         var applied = 0;
         List<string> remaining = [];
+        List<string> rejected = [];
 
         foreach (var relative in pending)
         {
+            // ═══ Ревью 5: путь из маркера не должен выходить за пределы каталога движка. ═══
+            if (!IsSafeRelativePath(engineDirectory, relative))
+            {
+                rejected.Add(relative);
+                continue;
+            }
+
             var target = Path.Combine(engineDirectory, relative);
             var staged = target + PendingSuffix;
 
@@ -119,7 +199,7 @@ public static class PendingFileUpdates
         }
 
         WriteMarker(engineDirectory, remaining);
-        return new PendingFilesResult(applied, remaining);
+        return new PendingFilesResult(applied, remaining, rejected);
     }
 
     /// <summary>Сохраняет отложенную версию файла и отмечает его в маркере.</summary>
@@ -128,6 +208,9 @@ public static class PendingFileUpdates
         ArgumentException.ThrowIfNullOrWhiteSpace(engineDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceFile);
         ArgumentException.ThrowIfNullOrWhiteSpace(relativePath);
+
+        if (!IsSafeRelativePath(engineDirectory, relativePath))
+            throw new ArgumentException($"Путь выходит за пределы каталога движка: {relativePath}", nameof(relativePath));
 
         var target = Path.Combine(engineDirectory, relativePath);
         var targetDirectory = Path.GetDirectoryName(target);

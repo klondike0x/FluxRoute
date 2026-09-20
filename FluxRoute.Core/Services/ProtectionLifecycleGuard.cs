@@ -181,10 +181,17 @@ public sealed class ProtectionLifecycleGuard
         bool useLimiter,
         out string? refusalReason)
     {
-        if (!Snapshot().TryAllow(generation, out refusalReason))
-            return false;
+        // ═══ Ревью 5: проверка жизненного цикла и расход бюджета выполняются под ОДНОЙ блокировкой
+        // стража. Раньше между Snapshot() и обращением к предохранителю состояние могло измениться
+        // (например, пользователь нажал Stop), и разрешение выдавалось бы по устаревшему снимку. ═══
+        lock (_sync)
+        {
+            var snapshot = new ProtectionLifecycleSnapshot(_generation, _stoppedByUser, _shuttingDown);
+            if (!snapshot.TryAllow(generation, out refusalReason))
+                return false;
 
-        return !useLimiter || _restartLimiter.TryBeginRestart(kind, nowMilliseconds, out refusalReason);
+            return !useLimiter || _restartLimiter.TryBeginRestart(kind, nowMilliseconds, out refusalReason);
+        }
     }
 
     /// <summary>Сбрасывает историю предохранителя — например, после ручного запуска пользователя.</summary>

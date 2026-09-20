@@ -155,10 +155,9 @@ public partial class App : Application
                     // Временно переключаем, чтобы закрытие диалога не завершило приложение.
                     ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
-                    // Диалог сам может поднять процесс с правами (кнопка «Перезапустить»),
-                    // поэтому мьютекс отпускаем до показа окна.
-                    _singleInstance?.Release();
-
+                    // ═══ Ревью 5: единственный экземпляр НЕ освобождается до показа диалога. Иначе
+                    // копия с правами, запущенная кнопкой «Перезапустить», начинала бы работу, пока
+                    // старый хост ещё останавливает сервисы. ═══
                     var prompt = new AdminPromptWindow();
                     prompt.ShowDialog();
 
@@ -170,6 +169,15 @@ public partial class App : Application
                         Log.Information("Admin choice saved: continueWithout={Choice}", prompt.ContinueWithoutAdmin);
                     }
 
+                    if (prompt.RestartRequested)
+                    {
+                        // ═══ Ревью 5: сначала останавливаем хост и сервисы (и только затем освобождается
+                        // единственный экземпляр), после чего запускаем копию с правами. ═══
+                        Log.Information("User requested restart as administrator.");
+                        await RelaunchElevatedAfterHostStopAsync(e.Args).ConfigureAwait(true);
+                        return;
+                    }
+
                     if (!prompt.ChoiceMade || !prompt.ContinueWithoutAdmin)
                     {
                         Log.Information("User did not choose to continue without administrator privileges.");
@@ -177,10 +185,10 @@ public partial class App : Application
                         return;
                     }
 
-                    // Пользователь остался без прав — снова становимся единственным экземпляром.
-                    if (_singleInstance is not null && !_singleInstance.TryAcquire(timeoutMs: 300))
+                    // Пользователь остался без прав: блокировку мы не отпускали, экземпляр наш.
+                    if (_singleInstance is not null && !_singleInstance.IsOwner)
                     {
-                        Log.Warning("FluxRoute уже запущен другим экземпляром — завершаемся.");
+                        Log.Warning("Единственный экземпляр потерян — завершаемся.");
                         Shutdown();
                         return;
                     }
@@ -318,6 +326,34 @@ public partial class App : Application
     }
 
     /// <summary>
+    /// Перезапуск с правами по запросу пользователя из диалога прав: сначала полностью останавливаем
+    /// хост и сервисы (и освобождаем единственный экземпляр), затем запускаем копию с правами (ревью 5).
+    /// </summary>
+    private async Task RelaunchElevatedAfterHostStopAsync(string[] arguments)
+    {
+        try
+        {
+            await StopHostAsync().ConfigureAwait(true);
+
+            if (!RestartAsAdmin(arguments))
+                Log.Warning("Administrator elevation was cancelled or failed after shutdown.");
+
+            Shutdown();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Log.Error(ex, "Не удалось перезапустить приложение с правами администратора.");
+            Shutdown();
+        }
+    }
+
+    /// <summary>
+    /// Хук остановки фоновых сервисов приложения (TG WS Proxy с draining), который ставит
+    /// <c>MainViewModel</c>. Нужен аварийному пути завершения, где ViewModel недоступна (ревью 5).
+    /// </summary>
+    internal static Func<Task>? ShutdownPreparationHook { get; set; }
+
+    /// <summary>
     /// Создаёт координатор завершения для аварийной ветки <see cref="OnExit"/>: тот же порядок
     /// «фоновые операции → хост → освобождение экземпляра».
     /// </summary>
@@ -385,6 +421,14 @@ public partial class App : Application
             {
                 Log.Warning("Файлы движка всё ещё заняты ({Files}); повторим при следующем запуске.",
                     string.Join(", ", result.Remaining));
+            }
+
+            // ═══ Ревью 5: маркер с путями за пределами engine/ игнорируется (защита от подмены). ═══
+            if (result.Rejected is { Count: > 0 })
+            {
+                Log.Warning("Отклонены небезопасные записи в {Marker}: {Files}",
+                    Core.Services.PendingFileUpdates.MarkerFileName,
+                    string.Join(", ", result.Rejected));
             }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -544,6 +588,20 @@ public partial class App : Application
                         var coordinator = CreateShutdownCoordinator(
                             (_, timeout) => host.StopAsync(timeout),
                             ex => Log.Error(ex, "Фоновая остановка хоста завершилась ошибкой."));
+
+                        // ═══ Ревью 5: в аварийном пути тоже останавливаем TG-прокси с draining. ═══
+                        var hook = ShutdownPreparationHook;
+                        if (hook is not null)
+                        {
+                            try
+                            {
+                                await hook().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                            }
+                            catch (Exception hookError) when (hookError is not OutOfMemoryException)
+                            {
+                                Log.Warning(hookError, "Остановка фоновых сервисов при выходе завершилась ошибкой.");
+                            }
+                        }
 
                         await coordinator.RunAsync().ConfigureAwait(false);
                     }

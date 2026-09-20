@@ -14,6 +14,14 @@ public partial class AdminPromptWindow : Window
     public bool ContinueWithoutAdmin { get; private set; }
     public bool ChoiceMade { get; private set; }
 
+    /// <summary>
+    /// true — пользователь выбрал «Перезапустить с правами». Сам процесс перезапускает приложение
+    /// (App): сначала останавливаются хост и сервисы, и только затем освобождается единственный
+    /// экземпляр и стартует копия с правами (ревью 5) — иначе elevated-процесс работал бы
+    /// параллельно со старым.
+    /// </summary>
+    public bool RestartRequested { get; private set; }
+
     public bool RememberChoice => RememberCheckBox.IsChecked == true;
 
     public AdminPromptWindow()
@@ -25,21 +33,12 @@ public partial class AdminPromptWindow : Window
     {
         try
         {
-            var exePath = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName;
-            if (exePath is null)
-                return;
-
-            var startInfo = new ProcessStartInfo(exePath)
-            {
-                UseShellExecute = true,
-                Verb = "runas"
-            };
-            var commandLineArgs = Environment.GetCommandLineArgs();
-            for (var i = 1; i < commandLineArgs.Length; i++)
-                startInfo.ArgumentList.Add(commandLineArgs[i]);
-
-            if (Process.Start(startInfo) is null)
-                return;
+            // ═══ Ревью 5: окно только фиксирует выбор. Перезапуск выполняет App после остановки
+            // хоста и сервисов, чтобы копия с правами не стартовала раньше (issue #103, single-instance). ═══
+            RestartRequested = true;
+            ChoiceMade = true;
+            ContinueWithoutAdmin = false;
+            Close();
         }
         catch
         {
