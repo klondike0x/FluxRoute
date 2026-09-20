@@ -140,13 +140,22 @@ public partial class App : Application
                         return;
                     }
 
-                    // Запомненный перезапуск не удался (UAC отменён) — ничего не останавливали,
-                    // показываем выбор ещё раз, как раньше.
-                    Log.Warning("Remembered administrator elevation failed or was cancelled; showing the admin prompt again.");
+                    // ═══ Ревью 13: хост уже остановлен, а единственный экземпляр освобождён — продолжать
+                    // инициализацию нельзя (обращение к _host.Services упало бы). Завершаем приложение
+                    // аккуратно и сообщаем пользователю: защиту можно поднять повторным запуском. ═══
+                    Log.Warning("Remembered administrator elevation failed or was cancelled after host stop; shutting down.");
 
-                    adminSettings.RememberAdminChoice = false;
-                    TrySaveAdminSettings(settingsService, adminSettings);
-                    decision = AdminStartupAction.PromptUser;
+                    WpfMessageBox.Show(
+                        "Запуск с правами администратора отменён.\n\n"
+                        + "FluxRoute закрывается, потому что службы уже были остановлены. "
+                        + "Запустите приложение снова и выберите режим без прав администратора.",
+                        "Перезапуск отменён",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+
+                    Shutdown();
+                    return;
+
                 }
 
                 if (decision == AdminStartupAction.ContinueWithNotice)
@@ -639,7 +648,12 @@ public partial class App : Application
                         ? viewModel.EnsureShutdownStartedAsync()
                         : StopHostAndReleaseAsync(),
                     ReleaseSingleInstance,
-                    ex => Log.Error(ex, "Аварийное завершение приложения завершилось ошибкой."));
+                    ex => Log.Error(ex, "Аварийное завершение приложения завершилось ошибкой."))
+                {
+                    // ═══ Ревью 13: production-путь тоже эскалирует — при зависшей остановке свои
+                    // процессы защиты принудительно завершаются, а не только пишется предупреждение. ═══
+                    ForceStop = () => viewModel?.ForceStopProtectionForEmergencyExit()
+                };
 
                 _ = runner.Start();
             }

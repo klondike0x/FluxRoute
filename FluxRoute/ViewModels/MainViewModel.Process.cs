@@ -652,6 +652,16 @@ public partial class MainViewModel
         }
 
         StopProtection(userInitiated: false);
+
+        // ═══ Ревью 13: перед новым запуском дожидаемся завершения остановленного движка, иначе
+        // старый процесс мог ещё держать WinDivert, когда поднимается новый. ═══
+        _ = RestartAfterStopAsync();
+    }
+
+    /// <summary>Дожидается остановки защиты и только затем запускает её заново.</summary>
+    private async Task RestartAfterStopAsync()
+    {
+        await AwaitPendingExitWaitsAsync().ConfigureAwait(true);
         StartProtection(userInitiated: false);
     }
 
@@ -679,7 +689,9 @@ public partial class MainViewModel
         AddZapretLog($"winws.exe запущен как дочерний процесс FluxRoute, PID: {winws.Id}");
         AddToRecentLogs($"✅ Запущен (PID: {winws.Id})");
 
-        _ = TrackDirectWinwsAsync(winws);
+        // ═══ Ревью 13: задача прямого трекера сохраняется так же, как BAT-трекера, и ожидается при
+        // завершении приложения — иначе прямой трекер мог продолжить recovery после Stop. ═══
+        _winwsTrackerTask = TrackDirectWinwsAsync(winws);
 
         RefreshDiagnostics();
         UpdateRuntimeInfo();
@@ -741,6 +753,13 @@ public partial class MainViewModel
 
     private async Task TrackDirectWinwsAsync(Process winws)
     {
+        // ═══ Ревью 13: у прямого трекера собственный токен, который он и передаёт в recovery —
+        // обращений к общему изменяемому полю нет. Новый запуск отменяет CTS этого трекера, поэтому
+        // его локальный токен навсегда остаётся отменённым. ═══
+        _hideWindowsCts?.Cancel();
+        _hideWindowsCts = new CancellationTokenSource();
+        var trackerToken = _hideWindowsCts.Token;
+        _launchDiagnosticToken = trackerToken;
         _hideWindowsCts?.Cancel();
         _hideWindowsCts = new CancellationTokenSource();
         var ct = _hideWindowsCts.Token;
@@ -1193,6 +1212,30 @@ public partial class MainViewModel
                 + $"({stillRunning} шт.) — единственный экземпляр освобождается, чтобы завершение не зависло.";
             Debug.WriteLine(message);
             AddZapretLog($"⚠️ {message}");
+        }
+    }
+
+    /// <summary>
+    /// Принудительная остановка своих процессов защиты для аварийного пути (эскалация при зависшей
+    /// остановке): выполняется синхронно и не ждёт результата — вызывается уже по истечении таймаута
+    /// (ревью 13).
+    /// </summary>
+    internal void ForceStopProtectionForEmergencyExit()
+    {
+        foreach (var process in CollectOwnedProtectionProcesses())
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Debug.WriteLine($"Аварийная остановка процесса защиты {process.Id} не удалась: {ex.Message}");
+            }
+            finally
+            {
+                process.Dispose();
+            }
         }
     }
 

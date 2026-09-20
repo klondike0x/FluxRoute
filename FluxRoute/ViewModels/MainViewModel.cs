@@ -153,6 +153,12 @@ public partial class MainViewModel : ObservableObject
         ("ожидание завершения процессов движка", AwaitPendingExitWaitsAsync)
     ];
 
+    /// <summary>
+    /// Остались ли свои процессы защиты. Проверяется перед освобождением единственного экземпляра:
+    /// пока процесс движка жив, блокировка не снимается (ревью 13).
+    /// </summary>
+    internal bool HasOwnedProtectionProcesses => CollectOwnedProtectionProcesses().Count > 0;
+
     /// <summary>Имена шагов завершения в порядке выполнения — для тестов production-последовательности.</summary>
     internal IReadOnlyList<string> ShutdownStepNames => BuildShutdownSteps().Select(step => step.Name).ToList();
 
@@ -175,7 +181,8 @@ public partial class MainViewModel : ObservableObject
         var coordinator = new Core.Helpers.ApplicationShutdownCoordinator(
             BuildShutdownSteps(),
             App.ReleaseSingleInstanceForShutdown,
-            ex => Debug.WriteLine($"Шаг завершения приложения: {ex.Message}"));
+            ex => Debug.WriteLine($"Шаг завершения приложения: {ex.Message}"),
+            releasePrecondition: () => !HasOwnedProtectionProcesses);
 
         await coordinator.RunAsync().ConfigureAwait(true);
 

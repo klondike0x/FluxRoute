@@ -18,6 +18,7 @@ public sealed class ApplicationShutdownCoordinator
     private readonly Func<Task> _stopHostAsync;
     private readonly Action _releaseSingleInstance;
     private readonly Action<Exception>? _onError;
+    private readonly Func<bool>? _releasePrecondition;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _completed;
 
@@ -30,14 +31,21 @@ public sealed class ApplicationShutdownCoordinator
     /// <param name="steps">Шаги в порядке выполнения (остановка защиты, TG-прокси, хоста и т.д.).</param>
     /// <param name="releaseSingleInstance">Освобождение единственного экземпляра — последний шаг.</param>
     /// <param name="onError">Необязательный обработчик ошибки шага.</param>
+    /// <param name="releasePrecondition">
+    /// Необязательное условие освобождения: пока оно не выполнено (например, свои процессы защиты ещё
+    /// живы), единственный экземпляр НЕ освобождается — блокировку снимет ОС при завершении процесса
+    /// (ревью 13).
+    /// </param>
     public ApplicationShutdownCoordinator(
         IReadOnlyList<(string Name, Func<Task> Step)> steps,
         Action releaseSingleInstance,
-        Action<Exception>? onError = null)
+        Action<Exception>? onError = null,
+        Func<bool>? releasePrecondition = null)
     {
         _steps = steps ?? throw new ArgumentNullException(nameof(steps));
         _releaseSingleInstance = releaseSingleInstance ?? throw new ArgumentNullException(nameof(releaseSingleInstance));
         _onError = onError;
+        _releasePrecondition = releasePrecondition;
         _stopBackgroundOperations = static () => Task.CompletedTask;
         _stopHostAsync = static () => Task.CompletedTask;
     }
@@ -61,6 +69,19 @@ public sealed class ApplicationShutdownCoordinator
 
     /// <summary>Выполнено ли завершение (повторные вызовы ничего не делают).</summary>
     public bool IsCompleted => _completed;
+
+    private bool SafePrecondition()
+    {
+        try
+        {
+            return _releasePrecondition!();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _onError?.Invoke(ex);
+            return false;   // при ошибке проверки блокировку не снимаем — безопаснее оставить её ОС
+        }
+    }
 
     /// <summary>Выполняет последовательность завершения один раз; освобождение экземпляра — последним.</summary>
     public async Task RunAsync()
@@ -108,8 +129,17 @@ public sealed class ApplicationShutdownCoordinator
                 }
             }
 
-            // ═══ Освобождение единственного экземпляра — всегда ПОСЛЕДНИМ шагом (ревью 10–11), и даже
-            // при ошибке выше: иначе следующий запуск не смог бы получить блокировку. ═══
+            // ═══ Освобождение единственного экземпляра — ПОСЛЕДНИМ шагом (ревью 10–11) и только при
+            // выполненном предусловии. Ревью 13: пока свои процессы защиты живы, блокировка НЕ
+            // снимается — иначе новая копия стартовала бы при работающем старом движке. Если условие не
+            // выполнено, блокировку снимает операционная система при завершении процесса. ═══
+            if (_releasePrecondition is not null && !SafePrecondition())
+            {
+                _onError?.Invoke(new InvalidOperationException(
+                    "Единственный экземпляр не освобождён: свои процессы защиты ещё не остановлены."));
+                return;
+            }
+
             try
             {
                 _releaseSingleInstance();

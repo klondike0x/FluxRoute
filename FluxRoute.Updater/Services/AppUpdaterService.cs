@@ -545,8 +545,10 @@ public class AppUpdaterService : IAppUpdaterService
             if (!signature.AllowsInstallation)
                 return (false, signature.Reason);
 
-            // ═══ Ревью 5: тот же ли манифест остался после проверки подписи. ═══
-            if (signature.Verified && !string.Equals(
+            // ═══ Ревью 5, 13: тот же ли манифест остался после проверки подписи. Проверка выполняется
+            // ВСЕГДА, в том числе в режиме «только SHA-256» (без GPG): иначе манифест можно было бы
+            // подменить между проверкой и установкой, и доверие опиралось бы лишь на скачанный хеш. ═══
+            if (!string.Equals(
                     manifestHashBefore,
                     UpdateIntegrityPolicy.ComputeFileHash(manifestPath),
                     StringComparison.OrdinalIgnoreCase))
