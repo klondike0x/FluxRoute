@@ -849,6 +849,53 @@ public partial class MainViewModel
     }
 
     /// <summary>
+    /// Обрабатывает случай, когда winws.exe не удалось обнаружить после старта (в том числе когда он
+    /// успел завершиться до опроса). Выполняет ту же диагностику, что и при мгновенном выходе:
+    /// состояние драйвера WinDivert, при необходимости повторный запуск, понятное сообщение в журнале
+    /// (issue #100, ревью 8).
+    /// </summary>
+    internal async Task HandleWinwsNotStartedAsync()
+    {
+        try
+        {
+            var snapshot = await _winDivertInspector.QueryAsync().ConfigureAwait(false);
+            var report = WinwsExitDiagnostics.Describe(
+                exitCode: null,
+                error: "процесс не обнаружен после запуска (завершился до опроса)",
+                uptime: TimeSpan.Zero);
+
+            await RunOnUiThreadAsync(() =>
+            {
+                AddZapretLog("winws.exe не найден после запуска BAT.");
+                AddZapretLog(WinwsExitDiagnostics.ToLogMessage(report));
+                AddZapretLog($"Состояние драйвера WinDivert: {snapshot.Describe()}");
+                AddToRecentLogs("❌ winws.exe не найден");
+                StatusText = "Не запущено";
+                IsRunning = false;
+            }).ConfigureAwait(false);
+
+            var advice = WinDivertPreflightPolicy.AdviseAfterImmediateExit(
+                snapshot.State,
+                markedForDeletion: snapshot.MarkedForDeletion,
+                driverFileMissing: !DriverFilesPresent(),
+                alreadyRetried: _winwsImmediateExitAttempts > 0);
+            await RunOnUiThreadAsync(() => AddZapretLog(advice.Message)).ConfigureAwait(false);
+
+            // Драйвер помечен на удаление или сбойный — без перезагрузки запуск не восстановить.
+            if (!advice.RetryAfterDriverReset && !advice.RebootRequired)
+                return;
+
+            await HandleImmediateWinwsExitAsync(allowDriverRetry: advice.RetryAfterDriverReset)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            await RunOnUiThreadAsync(() =>
+                AddZapretLog($"⚠️ Не удалось разобрать причину отсутствия winws.exe: {ex.Message}")).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
     /// Разбирает причину мгновенного выхода winws.exe: проверяет состояние службы драйвера WinDivert,
     /// при необходимости освобождает драйвер и повторяет запуск один раз, а если состояние без
     /// перезагрузки неисправимо — сообщает об этом прямо (issue #100).
@@ -948,13 +995,10 @@ public partial class MainViewModel
 
             if (winws is null)
             {
-                await RunOnUiThreadAsync(() =>
-                {
-                    AddZapretLog("winws.exe не найден после запуска BAT.");
-                    AddToRecentLogs("❌ winws.exe не найден");
-                    StatusText = "Не запущено";
-                    IsRunning = false;
-                }).ConfigureAwait(false);
+                // ═══ Ревью 8: движок успел запуститься и завершиться до опроса (или не стартовал
+                // вовсе). Раньше здесь был только текст «winws.exe не найден» без разбора причины —
+                // теперь это тот же путь диагностики, что и при прямом запуске (issue #100). ═══
+                await HandleWinwsNotStartedAsync().ConfigureAwait(false);
                 return;
             }
 
@@ -1307,18 +1351,47 @@ public partial class MainViewModel
         }
     }
 
-    private static Task RunOnUiThreadAsync(Action action)
+    private async Task RunOnUiThreadAsync(Action action)
     {
+        // ═══ Ревью 8: тестовый шов — детерминированное выполнение без зависимости от чужого
+        // Application в параллельном прогоне. ═══
+        if (UiThreadOverride is not null)
+        {
+            await UiThreadOverride(action).ConfigureAwait(false);
+            return;
+        }
+
         var app = Application.Current;
-        if (app is null || app.Dispatcher.HasShutdownStarted || app.Dispatcher.HasShutdownFinished)
-            return Task.CompletedTask;
+        if (app is null)
+        {
+            // ═══ Ревью 8: без UI-потока (тесты, CLI) выполняем действие на текущем потоке —
+            // иначе журнал и состояние молча теряли бы сообщения (диагностика #100 тому пример). ═══
+            action();
+            return;
+        }
+
+        if (app.Dispatcher.HasShutdownStarted || app.Dispatcher.HasShutdownFinished)
+            return;
 
         if (app.Dispatcher.CheckAccess())
         {
             action();
-            return Task.CompletedTask;
+            return;
         }
 
-        return app.Dispatcher.InvokeAsync(action).Task;
+        // ═══ Ревью 8: ожидание UI-потока ограничено. Если диспетчер не обслуживается (приложение
+        // завершается или поток занят длительной операцией), не залипаем навсегда — журнал важнее
+        // обновления конкретной строки. ═══
+        try
+        {
+            await app.Dispatcher.InvokeAsync(action).Task.WaitAsync(UiThreadTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            Debug.WriteLine("RunOnUiThreadAsync: UI-поток не ответил за отведённое время.");
+        }
     }
+
+    /// <summary>Предельное ожидание UI-потока для служебных обновлений журнала и состояния.</summary>
+    private static readonly TimeSpan UiThreadTimeout = TimeSpan.FromSeconds(5);
 }

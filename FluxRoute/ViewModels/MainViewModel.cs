@@ -34,9 +34,19 @@ public partial class MainViewModel : ObservableObject
     /// Возвращает итог сохранения, чтобы вызывающий сообщил пользователю, уцелели ли правки
     /// (Codex P2, ревью pullrequestreview-5191807645 и pullrequestreview-5191837234).
     /// </summary>
-    public HostlistPendingEditsResult RequestApplicationShutdown()
+    /// <summary>
+    /// Синхронная точка входа для обработчиков событий: запускает асинхронное завершение и не
+    /// блокирует вызывающий поток.
+    /// </summary>
+    public void RequestApplicationShutdown() => _ = RequestApplicationShutdownAsync();
+
+    /// <summary>
+    /// Сохраняет незаписанные правки хостлистов и инициирует завершение приложения.
+    /// Все обращения к UI-потоку асинхронные и ограниченные по времени (AGENTS 02-ASYNC, ревью 8).
+    /// </summary>
+    public async Task<HostlistPendingEditsResult> RequestApplicationShutdownAsync()
     {
-        var outcome = SaveHostlistEditsBeforeShutdown();
+        var outcome = await SaveHostlistEditsBeforeShutdownAsync().ConfigureAwait(true);
 
         switch (outcome)
         {
@@ -79,13 +89,36 @@ public partial class MainViewModel : ObservableObject
     /// Выполняет последовательность завершения на UI-потоке: состояние ViewModel меняется там же,
     /// где и обычно, поэтому нет обновления привязанных свойств из чужого потока.
     /// </summary>
-    private Task RunShutdownOnUiThreadAsync()
+    private async Task RunShutdownOnUiThreadAsync()
     {
+        // ═══ Ревью 8: тестовый шов — детерминированное завершение без чужого Application. ═══
+        if (UiThreadOverride is not null)
+        {
+            await ShutdownApplicationAsync().ConfigureAwait(false);
+            return;
+        }
+
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is null || dispatcher.CheckAccess())
-            return ShutdownApplicationAsync();
+        {
+            await ShutdownApplicationAsync().ConfigureAwait(false);
+            return;
+        }
 
-        return dispatcher.InvokeAsync(ShutdownApplicationAsync).Task.Unwrap();
+        // ═══ Ревью 8: ожидание UI-потока ограничено: если диспетчер не обслуживается (приложение
+        // уже закрывается или поток занят), завершение продолжается вне UI-потока — но обязательно
+        // выполняется целиком, иначе сервисы остались бы неостановленными. ═══
+        try
+        {
+            await dispatcher.InvokeAsync(ShutdownApplicationAsync).Task.Unwrap()
+                .WaitAsync(UiThreadTimeout)
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            Debug.WriteLine("Завершение приложения: UI-поток не ответил, продолжаем вне UI-потока.");
+            await ShutdownApplicationAsync().ConfigureAwait(false);
+        }
     }
 
     private async Task ShutdownApplicationAsync()
@@ -110,7 +143,24 @@ public partial class MainViewModel : ObservableObject
             Logs.Add($"⚠️ Ошибка остановки хоста при выходе: {ex.Message}");
         }
 
-        Application.Current?.Shutdown();
+        // ═══ Ревью 8: Shutdown() вправе вызывать только UI-поток приложения. Если последовательность
+        // выполнялась вне его (UI-поток не ответил, хедлесс-режим), закрытие планируется на диспетчере
+        // приложения, а ошибки не ломают завершение. ═══
+        try
+        {
+            var app = Application.Current;
+            if (app is null)
+                return;
+
+            if (app.Dispatcher.CheckAccess())
+                app.Shutdown();
+            else
+                _ = app.Dispatcher.InvokeAsync(app.Shutdown);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Debug.WriteLine($"Закрытие приложения не выполнено: {ex.Message}");
+        }
     }
 
     private readonly object _shutdownSync = new();
@@ -127,28 +177,48 @@ public partial class MainViewModel : ObservableObject
     /// (Codex P2, ревью pullrequestreview-5191769205). Возвращает итог сохранения
     /// (Codex P2, ревью pullrequestreview-5191807645 и pullrequestreview-5191837234).
     /// </summary>
-    private HostlistPendingEditsResult SaveHostlistEditsBeforeShutdown()
+    private async Task<HostlistPendingEditsResult> SaveHostlistEditsBeforeShutdownAsync()
     {
-        var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.CheckAccess()
-            || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+        // ═══ Ревью 8: раньше здесь был БЛОКИРУЮЩИЙ dispatcher.Invoke — при неотвечающем UI-потоке
+        // завершение приложения залипало навсегда. Теперь ожидание ограничено, а при недоступном
+        // диспетчере (тесты, CLI, завершение) сохранение выполняется на текущем потоке. ═══
+        if (UiThreadOverride is not null
+            || Application.Current?.Dispatcher is not { } dispatcher
+            || dispatcher.CheckAccess()
+            || dispatcher.HasShutdownStarted
+            || dispatcher.HasShutdownFinished)
         {
             return Hostlists.SavePendingEdits();
         }
 
-        return dispatcher.Invoke(() => Hostlists.SavePendingEdits());
+        try
+        {
+            return await dispatcher
+                .InvokeAsync(() => Hostlists.SavePendingEdits())
+                .Task
+                .WaitAsync(UiThreadTimeout)
+                .ConfigureAwait(true);
+        }
+        catch (TimeoutException)
+        {
+            Debug.WriteLine("Сохранение правок хостлистов: UI-поток не ответил — сохраняем на текущем потоке.");
+            return Hostlists.SavePendingEdits();
+        }
     }
 
     /// <summary>
-    /// Блокирующе сообщает о потере буфера перед программным завершением.
+    /// Сообщает о потере буфера перед программным завершением, не блокируя вызывающий поток.
     /// Логи в память уже не успеют увидеть пользователь или редактор — приложение закрывается.
     /// </summary>
-    private static void ShowPendingEditsLossWarning()
+    private void ShowPendingEditsLossWarning()
     {
         const string title = "⚠️ Правки хостлистов потеряны";
         const string message =
             "Не удалось сохранить правки ни в исходный файл, ни в копию восстановления.\n\n" +
             "Содержимое редактора будет потеряно после закрытия приложения.";
+
+        if (UiThreadOverride is not null)
+            return;
 
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
@@ -159,7 +229,7 @@ public partial class MainViewModel : ObservableObject
         if (dispatcher.CheckAccess())
             ShowDialog();
         else
-            dispatcher.Invoke(ShowDialog);
+            _ = dispatcher.InvokeAsync(ShowDialog);   // без блокировки вызывающего потока (ревью 8)
     }
 
     // ── Коллекции ──
@@ -182,18 +252,35 @@ public partial class MainViewModel : ObservableObject
     /// </summary>
     public ObservableCollection<string> ZapretLogs { get; } = new();
 
+    /// <summary>
+    /// Тестовый шов: подменяет переход в UI-поток. В тестах позволяет проверять журнал и состояние
+    /// детерминированно, не завися от чужого <c>Application</c> (ревью 8).
+    /// </summary>
+    internal Func<Action, Task>? UiThreadOverride { get; set; }
+
     /// <summary>Пишет строку в журнал движка zapret (с переходом в UI-поток).</summary>
     private void AddZapretLog(string message)
     {
         if (string.IsNullOrWhiteSpace(message))
             return;
 
-        if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
+        if (UiThreadOverride is not null)
         {
-            dispatcher.BeginInvoke(() => AddZapretLog(message));
+            AddZapretLogCore(message);
             return;
         }
 
+        if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(() => AddZapretLogCore(message));
+            return;
+        }
+
+        AddZapretLogCore(message);
+    }
+
+    private void AddZapretLogCore(string message)
+    {
         ZapretLogs.Add(message);
         while (ZapretLogs.Count > MaxLogEntries)
             ZapretLogs.RemoveAt(0);
@@ -598,7 +685,7 @@ public partial class MainViewModel : ObservableObject
         {
             // ═══ Ревью 2–5: асинхронно останавливаем TG-прокси и хост (без блокировки UI-потока),
             // и только затем завершаем приложение. ═══
-            RequestApplicationShutdown();
+            await RequestApplicationShutdownAsync().ConfigureAwait(true);
 
             await EnsureShutdownStartedAsync().ConfigureAwait(true);
         }
@@ -615,7 +702,7 @@ public partial class MainViewModel : ObservableObject
     {
         // Последовательность завершения общая для всех путей: TG-прокси (draining) → хост →
         // освобождение единственного экземпляра → закрытие приложения (ревью 4–6).
-        RequestApplicationShutdown();
+        await RequestApplicationShutdownAsync().ConfigureAwait(true);
 
         await EnsureShutdownStartedAsync().ConfigureAwait(true);
     }
@@ -1524,7 +1611,7 @@ public partial class MainViewModel : ObservableObject
             refreshDiagnostics: RefreshDiagnostics,
             addAppLog: msg => Logs.Add(msg),
             addRecentLog: AddToRecentLogs,
-            requestApplicationShutdown: RequestApplicationShutdown,
+            requestApplicationShutdown: RequestApplicationShutdownAsync,
             completeShutdownAsync: EnsureShutdownStartedAsync);
 
         Diagnostics.PropertyChanged += (_, e) => OnPropertyChanged(e.PropertyName);

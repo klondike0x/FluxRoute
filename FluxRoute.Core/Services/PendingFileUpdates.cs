@@ -161,6 +161,14 @@ public static class PendingFileUpdates
                 continue;
             }
 
+            // ═══ Ревью 8: и сам отложенный файл проверяем на ссылки — иначе подмена .new на
+            // символическую/жёсткую ссылку увела бы запись за пределы каталога движка. ═══
+            if (FileLinkInspector.HasReparsePointInPath(staged) || FileLinkInspector.HasExtraHardLinks(staged))
+            {
+                rejected.Add(relative);
+                continue;
+            }
+
             try
             {
                 if (File.Exists(target))

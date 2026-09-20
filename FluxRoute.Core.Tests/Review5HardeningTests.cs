@@ -60,6 +60,32 @@ public sealed class PendingFileUpdatesPathTests : IDisposable
         try { File.Delete(outside); } catch (IOException) { }
     }
 
+    [RequireFileLinksFact]
+    public void Apply_RejectsStagedFileThatIsAHardLink()
+    {
+        // ═══ Ревью 8: подмена отложенного файла (.new) ссылкой не должна приводить к записи за
+        // пределы каталога движка. ═══
+        var outside = Path.Combine(Path.GetDirectoryName(_engine)!, "outside-target.bin");
+        File.WriteAllText(outside, "outside");
+
+        var target = Path.Combine(_engine, "version.txt");
+        File.WriteAllText(target, "installed");
+
+        var staged = target + PendingFileUpdates.PendingSuffix;
+        Assert.True(FileLinkInspector.TryCreateHardLink(staged, outside));
+
+        File.WriteAllLines(Path.Combine(_engine, PendingFileUpdates.MarkerFileName), ["version.txt"]);
+
+        var result = PendingFileUpdates.Apply(_engine);
+
+        Assert.Equal(0, result.Applied);
+        Assert.Contains("version.txt", result.Rejected);
+        Assert.Equal("installed", File.ReadAllText(target));
+        Assert.Equal("outside", File.ReadAllText(outside));
+
+        try { File.Delete(outside); } catch (IOException) { }
+    }
+
     [Fact]
     public void DeferFile_Throws_ForPathOutsideEngine()
     {

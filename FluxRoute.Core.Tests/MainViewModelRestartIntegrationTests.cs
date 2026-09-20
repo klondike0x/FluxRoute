@@ -9,22 +9,21 @@ namespace FluxRoute.Core.Tests;
 
 /// <summary>
 /// Тесты собирают реальный <see cref="MainViewModel"/> (с фоновыми компонентами), поэтому выполняются
-/// последовательно и не параллельно с остальными классами: иначе прогон становится недетерминированным.
+/// последовательно и не параллельно с другими классами: иначе прогон становится недетерминированным.
 /// </summary>
 [CollectionDefinition("MainViewModelIntegration", DisableParallelization = true)]
 public sealed class MainViewModelIntegrationCollection;
 
 /// <summary>
-/// Интеграционный тест ограничителя автоматических перезапусков на реальном <see cref="MainViewModel"/>
-/// (ревью 3, блокер 1).
+/// Интеграционные тесты жизненного цикла защиты на реальном <see cref="MainViewModel"/>.
 ///
-/// Проверяется связка «барьер + сброс бюджета»: раньше <c>StartProtection()</c> безусловно вызывал
-/// <c>ResetRestartLimiter()</c>, поэтому каждый автоматический перезапуск заново выдавал полный бюджет
-/// и цикл перезапусков (issue #99) мог продолжаться бесконечно.
+/// Проверяется связка «барьер + сброс бюджета» (issue #99): раньше <c>StartProtection()</c> безусловно
+/// вызывал <c>ResetRestartLimiter()</c>, поэтому каждый автоматический перезапуск заново выдавал полный
+/// бюджет и цикл перезапусков мог продолжаться бесконечно. Дополнительно проверяются единая операция
+/// завершения приложения и диагностика отсутствующего winws.exe (issue #100, ревью 8).
 ///
-/// Тест идёт тем же путём, что и приложение (<c>StartProtectionAutomaticallyAsync</c> →
-/// <c>StartProtection</c>). Каталог движка пуст, поэтому профиль не запускается: проверяется решение
-/// стража, а не запуск процессов.
+/// Тесты идут тем же путём, что и приложение. Каталог движка пуст, поэтому профиль не запускается:
+/// проверяется решение стража, а не запуск процессов.
 /// </summary>
 [Collection("MainViewModelIntegration")]
 public sealed class MainViewModelRestartIntegrationTests : IDisposable
@@ -112,6 +111,59 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Ревью 8: завершение приложения — одна разделяемая операция. Все пути (кнопка, трей, обновление)
+    /// получают одну и ту же задачу, а последовательность выполняется ровно один раз.
+    /// </summary>
+    [Fact]
+    public async Task EnsureShutdownStarted_ReturnsSameTask_AndRunsSequenceOnce()
+    {
+        var vm = CreateViewModel();
+        try
+        {
+            await vm.RequestApplicationShutdownAsync();
+
+            var first = vm.EnsureShutdownStartedAsync();
+            var second = vm.EnsureShutdownStartedAsync();
+
+            Assert.Same(first, second);
+
+            await first.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(1, vm.ShutdownSequenceRuns);
+            Assert.True(vm.IsApplicationShutdownRequested);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    /// <summary>
+    /// Ревью 8 (issue #100): если winws.exe завершился до опроса (или не стартовал), пользователь должен
+    /// получить ту же диагностику, что и при мгновенном выходе, а не только «не найден».
+    /// </summary>
+    [Fact]
+    public async Task WinwsNotDetected_ProducesDriverDiagnostics_AndStops()
+    {
+        var vm = CreateViewModel();
+        try
+        {
+            await vm.HandleWinwsNotStartedAsync();
+
+            var zapretLogs = string.Join("\n", vm.ZapretLogs);
+
+            Assert.Contains("winws.exe не найден после запуска BAT", zapretLogs, StringComparison.Ordinal);
+            Assert.Contains("Состояние драйвера WinDivert", zapretLogs, StringComparison.Ordinal);
+            Assert.Contains("остановлена (драйвер выгружен)", zapretLogs, StringComparison.Ordinal);
+            Assert.False(vm.IsRunning);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
     private MainViewModel CreateViewModel()
     {
         var engineDir = Path.Combine(_root, "engine");
@@ -151,7 +203,7 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         var httpClientFactory = new Mock<IHttpClientFactory>();
         httpClientFactory.Setup(x => x.CreateClient(It.IsAny<string>())).Returns(new HttpClient());
 
-        return new MainViewModel(
+        var vm = new MainViewModel(
             settingsService,
             updater.Object,
             new Mock<IAppUpdaterService>().Object,
@@ -165,7 +217,35 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
             materializer,
             httpClientFactory.Object,
             taskScheduler: taskScheduler.Object,
-            winDivertStateInspector: new Mock<IWinDivertStateInspector>().Object);
+            winDivertStateInspector: CreateWinDivertInspector());
+
+        // Ревью 8: детерминированный журнал — параллельный тест мог создать Application, и без шва
+        // обновления журнала уходили бы в чужой диспетчер асинхронно.
+        vm.UiThreadOverride = action =>
+        {
+            action();
+            return Task.CompletedTask;
+        };
+
+        return vm;
+    }
+
+    /// <summary>
+    /// Инспектор драйвера: служба остановлена. Для диагностики отсутствующего winws.exe этого
+    /// достаточно: совет не требует повтора запуска, поэтому тест проверяет именно диагностику
+    /// (вариант с повтором закрыт тестами <c>WinDivertPreflightPolicy</c>).
+    /// </summary>
+    private static IWinDivertStateInspector CreateWinDivertInspector()
+    {
+        var inspector = new Mock<IWinDivertStateInspector>();
+        inspector
+            .Setup(i => i.QueryAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WinDivertStateSnapshot(
+                WinDivertServiceState.Stopped,
+                MarkedForDeletion: false,
+                RawOutput: "STATE : 1 STOPPED"));
+
+        return inspector.Object;
     }
 
     public void Dispose()

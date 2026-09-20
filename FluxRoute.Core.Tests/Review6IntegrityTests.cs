@@ -9,57 +9,11 @@ using Moq;
 namespace FluxRoute.Core.Tests;
 
 /// <summary>
-/// Ревью 6: shutdown приложения — ОДНА разделяемая операция. Любой путь (кнопка, трей, обновление)
-/// ждёт ту же задачу, поэтому «draining TG-прокси → остановка хоста → освобождение экземпляра»
-/// нельзя обойти параллельным вызовом.
+/// Ревью 6: перезапуск с правами выполняется тем же компонентом, что использует App
+/// (<see cref="ElevationRelaunchCoordinator"/>).
 /// </summary>
-public sealed class ShutdownOperationTests
+public sealed class ElevationRelaunchCoordinatorTests
 {
-    [Fact]
-    public async Task EnsureShutdownStarted_ReturnsTheSameTask_ForRepeatedCalls()
-    {
-        var coordinator = new ApplicationShutdownCoordinator(
-            () => Task.CompletedTask,
-            () => Task.CompletedTask,
-            () => { });
-
-        var runs = 0;
-        var first = coordinator.RunAsync();
-        var second = coordinator.RunAsync();
-
-        await Task.WhenAll(first, second);
-        runs = coordinator.IsCompleted ? 1 : 0;
-
-        // Компонент завершения идемпотентен: тело выполняется один раз.
-        Assert.Equal(1, runs);
-        Assert.True(coordinator.IsCompleted);
-    }
-
-    [Fact]
-    public async Task SharedShutdownOperation_RunsBodyOnce_UnderParallelCallers()
-    {
-        // Та же семантика, что у MainViewModel.EnsureShutdownStartedAsync: одна задача на всех.
-        var runs = 0;
-        var sync = new object();
-        Task? shared = null;
-
-        Task EnsureStarted()
-        {
-            lock (sync)
-            {
-                return shared ??= Task.Run(async () =>
-                {
-                    Interlocked.Increment(ref runs);
-                    await Task.Delay(50);
-                });
-            }
-        }
-
-        await Task.WhenAll(Enumerable.Range(0, 32).Select(_ => EnsureStarted()));
-
-        Assert.Equal(1, runs);
-    }
-
     [Fact]
     public async Task ElevationRelaunch_StopsServicesBeforeStartingElevatedCopy()
     {
@@ -133,6 +87,88 @@ public sealed class ShutdownOperationTests
 }
 
 /// <summary>
+/// Тесты ссылок выполняются только там, где окружение умеет создавать junction и жёсткие ссылки.
+/// Невозможность — явный пропуск с причиной, а не тихо «пройденный» тест (ревью 8). В CI
+/// (windows-latest) такие ссылки создаются, поэтому проверка там реально выполняется.
+/// </summary>
+public sealed class RequireFileLinksFactAttribute : FactAttribute
+{
+    /// <summary>Переменная окружения для CI: требовать проверки ссылок.</summary>
+    public const string RequireEnvironmentVariable = "REQUIRE_FILE_LINK_TESTS";
+
+    private static readonly Lazy<string?> UnavailabilityReason = new(ProbeEnvironment);
+
+    public RequireFileLinksFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable(RequireEnvironmentVariable) == "1")
+            return;
+
+        var reason = UnavailabilityReason.Value;
+        if (reason is not null)
+            Skip = reason;
+    }
+
+    private static string? ProbeEnvironment()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "FluxRouteLinkProbe", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+
+        try
+        {
+            var target = Path.Combine(directory, "target");
+            Directory.CreateDirectory(target);
+            var source = Path.Combine(directory, "source.bin");
+            File.WriteAllText(source, "probe");
+
+            var link = Path.Combine(target, "link.bin");
+            if (!FileLinkInspector.TryCreateHardLink(link, source))
+                return $"окружение не позволяет создать жёсткую ссылку; для обязательной проверки задайте {RequireEnvironmentVariable}=1.";
+
+            var junction = Path.Combine(directory, "junction");
+            var startInfo = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junction}\" \"{target}\"")
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+
+            using var process = System.Diagnostics.Process.Start(startInfo);
+            if (process is null)
+                return $"не удалось запустить cmd.exe для проверки junction; для обязательной проверки задайте {RequireEnvironmentVariable}=1.";
+
+            process.WaitForExit(10_000);
+            if (process.ExitCode != 0 || !Directory.Exists(junction))
+                return $"окружение не позволяет создать junction; для обязательной проверки задайте {RequireEnvironmentVariable}=1.";
+
+            return null;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return $"проверка ссылок невозможна ({ex.GetType().Name}: {ex.Message}); для обязательной проверки задайте {RequireEnvironmentVariable}=1.";
+        }
+        finally
+        {
+            try
+            {
+                foreach (var entry in Directory.EnumerateDirectories(directory))
+                {
+                    if ((File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0)
+                        Directory.Delete(entry);
+                }
+
+                if (Directory.Exists(directory))
+                    Directory.Delete(directory, recursive: true);
+            }
+            catch (IOException)
+            {
+                // Временный каталог уберёт система.
+            }
+        }
+    }
+}
+
+/// <summary>
 /// Ревью 6: ссылки в каталоге движка. Отклоняются junction/symlink в самом пути и жёсткие ссылки
 /// на целевой файл (они не помечены <see cref="FileAttributes.ReparsePoint"/>).
 /// </summary>
@@ -158,7 +194,7 @@ public sealed class FileLinkHardeningTests : IDisposable
         Assert.False(FileLinkInspector.HasExtraHardLinks(file));
     }
 
-    [Fact]
+    [RequireFileLinksFact]
     public void JunctionInsideEngine_MakesPathUnsafe()
     {
         var outside = Path.Combine(_root, "outside");
@@ -166,28 +202,26 @@ public sealed class FileLinkHardeningTests : IDisposable
         File.WriteAllText(Path.Combine(outside, "evil.exe"), "evil");
 
         var junction = Path.Combine(_engine, "link");
-        if (!CreateJunction(junction, outside))
-            return; // окружение не позволяет создать junction — проверка пропускается
+        Assert.True(CreateJunction(junction, outside), "окружение не позволило создать junction — тест должен быть пропущен (см. RequireFileLinksFactAttribute)");
 
         Assert.True(PendingFileUpdates.IsSafeRelativePath(_engine, "link/evil.exe") == false);
         Assert.True(FileLinkInspector.HasReparsePointInPath(junction));
     }
 
-    [Fact]
+    [RequireFileLinksFact]
     public void HardLinkToFileOutsideEngine_IsRejected()
     {
         var outsideFile = Path.Combine(_root, "outside.bin");
         File.WriteAllText(outsideFile, "outside");
 
         var insideLink = Path.Combine(_engine, "bin", "winws.exe");
-        if (!FileLinkInspector.TryCreateHardLink(insideLink, outsideFile))
-            return; // жёсткие ссылки недоступны в этом окружении
+        Assert.True(FileLinkInspector.TryCreateHardLink(insideLink, outsideFile), "окружение не позволило создать жёсткую ссылку — тест должен быть пропущен (см. RequireFileLinksFactAttribute)");
 
         Assert.True(FileLinkInspector.HasExtraHardLinks(insideLink));
         Assert.False(PendingFileUpdates.IsSafeRelativePath(_engine, "bin/winws.exe"));
     }
 
-    [Fact]
+    [RequireFileLinksFact]
     public void EngineDirectoryThatIsItselfAJunction_IsRejected()
     {
         var realEngine = Path.Combine(_root, "real-engine");
@@ -195,8 +229,7 @@ public sealed class FileLinkHardeningTests : IDisposable
         File.WriteAllText(Path.Combine(realEngine, "bin", "winws.exe"), "binary");
 
         var junctionEngine = Path.Combine(_root, "engine-junction");
-        if (!CreateJunction(junctionEngine, realEngine))
-            return;
+        Assert.True(CreateJunction(junctionEngine, realEngine), "окружение не позволило создать junction — тест должен быть пропущен (см. RequireFileLinksFactAttribute)");
 
         Assert.False(PendingFileUpdates.IsSafeRelativePath(junctionEngine, "bin/winws.exe"));
     }

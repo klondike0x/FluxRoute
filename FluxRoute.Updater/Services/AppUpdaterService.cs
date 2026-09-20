@@ -799,10 +799,17 @@ public class AppUpdaterService : IAppUpdaterService
             UpdateElevationPolicy.StopEnginesBestEffort(OwnedProcessPolicy.GetEngineDirectory(exeDir), onProgress);
             // ═══ Ревью 6: проверяем только свои процессы движка (по каталогу установки). ═══
             var launcherEngineDirectory = OwnedProcessPolicy.GetEngineDirectory(exeDir);
+
+            // ═══ Ревью 8: проверка «защита ещё работает» выполняется асинхронно — 5-секундное
+            // синхронное ожидание sc query убрано из пути обновления. ═══
+            var protectionRunning = await UpdateElevationPolicy
+                .IsProtectionRunningAsync(launcherEngineDirectory, ct)
+                .ConfigureAwait(false);
+
             var launch = UpdateElevationPolicy.PreparePortableLaunch(
                 batPath,
                 UpdateElevationPolicy.IsProcessElevated,
-                () => UpdateElevationPolicy.IsProtectionRunning(launcherEngineDirectory));
+                () => protectionRunning);
 
             onProgress(string.Equals(launch.Verb, "runas", StringComparison.Ordinal)
                 ? "🔐 Защита запущена с правами администратора — запрашиваем права для её остановки..."

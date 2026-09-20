@@ -27,7 +27,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
     private readonly Action _refreshDiagnostics;
     private readonly Action<string> _addAppLog;
     private readonly Action<string> _addRecentLog;
-    private readonly Func<HostlistPendingEditsResult> _requestApplicationShutdown;
+    private readonly Func<Task<HostlistPendingEditsResult>> _requestApplicationShutdown;
     private readonly Func<Task> _completeShutdownAsync;
 
     private UpdateInfo? _pendingUpdate;
@@ -62,7 +62,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
         Action refreshDiagnostics,
         Action<string> addAppLog,
         Action<string> addRecentLog,
-        Func<HostlistPendingEditsResult> requestApplicationShutdown,
+        Func<Task<HostlistPendingEditsResult>> requestApplicationShutdown,
         Func<Task>? completeShutdownAsync = null)
     {
         _updater = updater;
@@ -337,7 +337,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             // содержимое лежит в каталоге восстановления, а если и копию записать не получилось —
             // сообщаем, что правки потеряны (Codex P2, ревью pullrequestreview-5191807645
             // и pullrequestreview-5191837234).
-            switch (_requestApplicationShutdown())
+            switch (await _requestApplicationShutdown().ConfigureAwait(true))
             {
                 case HostlistPendingEditsResult.PreservedToRecovery:
                     AddLog("⚠️ Правки хостлистов записать не удалось — копия в каталоге восстановления");

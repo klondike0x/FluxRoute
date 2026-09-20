@@ -6,24 +6,18 @@ using FluxRoute.Core.Services;
 namespace FluxRoute.Updater.Services;
 
 /// <summary>
-/// Решает, нужно ли портативному bat-заменщику повышение прав.
-/// Сам BAT гасит движки (`taskkill /IM winws.exe`, `taskkill /IM winws2.exe`,
-/// `net stop WinDivert`) и ждёт освобождения драйвера, но делает это с правами того, кто его
-/// запустил. Из приложения, работающего без повышения, `taskkill` не убьёт winws, запущенный
-/// с правами администратора (частный случай: прошлый запуск с правами или неполное завершение),
-/// а `net stop WinDivert` не остановит драйвер.
+/// Политика прав для portable-обновления: нужно ли запускать BAT с <c>runas</c>.
 ///
-/// Проверять нужно оба вида защиты: процессы движка и kernel-службу драйвера. У службы WinDivert
-/// нет собственного процесса (файла `WinDivert.exe` в системе обычно нет), поэтому проверка только
-/// по именам процессов считала её снятой, BAT запускался без `runas`, не мог выполнить
-/// `net stop WinDivert` и доходил до ветки отмены: скачанный архив и распакованная папка удалялись,
-/// запускалась СТАРАЯ версия, хотя DownloadAndApplyAsync уже вернул успех и UI закрылся
-/// (Codex P1, ревью #76). Поэтому запрашиваем UAC ровно тогда, когда защита действительно
-/// осталась запущена после попытки снять её без прав.
+/// BAT гасит только свои процессы движка (по каталогу установки) и не останавливает общий
+/// драйвер WinDivert, но делает это с правами того, кто его запустил: из приложения без
+/// повышения снять запущенный с правами winws.exe не удастся, поэтому нужен UAC.
+/// Проверяются оба вида защиты — свои процессы движка и kernel-служба драйвера: у службы
+/// WinDivert нет собственного процесса, поэтому проверка только по именам процессов считала
+/// её снятой, BAT запускался без <c>runas</c>, доходил до ветки отмены и запускал СТАРУЮ
+/// версию, хотя обновление уже вернуло успех (Codex P1, ревью #76).
 /// </summary>
 public static class UpdateElevationPolicy
 {
-    /// <summary>Процессы, которые BAT обязан погасить перед заменой файлов (совпадает с taskkill в BAT).</summary>
     /// <summary>Имена процессов движка (WinDivert — драйвер, а не процесс, поэтому его здесь нет).</summary>
     public static readonly string[] EngineProcessNames = ["winws", "winws2"];
 
@@ -116,8 +110,68 @@ public static class UpdateElevationPolicy
 
 
     /// <summary>
-    /// Загружена ли служба драйвера WinDivert. Состояние спрашиваем у SCM: процесса у kernel-драйвера
-    /// нет, поэтому <see cref="IsEngineProcessRunning"/> его не видит.
+    /// Асинхронная проверка «защита ещё работает»: свои процессы движка по каталогу установки и
+    /// состояние службы драйвера WinDivert. Используется в portable-обновлении, где нельзя
+    /// блокировать поток (ревью 8).
+    /// </summary>
+    public static async Task<bool> IsProtectionRunningAsync(string engineDirectory, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(engineDirectory);
+
+        if (IsEngineProcessRunning(engineDirectory))
+            return true;
+
+        return await IsDriverServiceRunningAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Загружена ли служба драйвера WinDivert (асинхронно, с отменой). Состояние спрашиваем у SCM:
+    /// процесса у kernel-драйвера нет, поэтому <see cref="IsEngineProcessRunning"/> его не видит.
+    /// </summary>
+    public static async Task<bool> IsDriverServiceRunningAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            using var query = new Process
+            {
+                StartInfo = new ProcessStartInfo("sc.exe", $"query \"{DriverServiceName}\"")
+                {
+                    CreateNoWindow         = true,
+                    UseShellExecute        = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError  = true
+                }
+            };
+            query.Start();
+
+            try
+            {
+                await query.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                try { query.Kill(entireProcessTree: true); } catch { }
+                return true;
+            }
+
+            var output = query.StandardOutput.ReadToEnd();
+            return output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase)
+                || output.Contains("START_PENDING", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Служба может отсутствовать — тогда драйвер не держит файлы движка.
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Синхронная проверка службы драйвера (для вызовов вне async-контекста: тесты, предварительные
+    /// проверки). В обновлении используется <see cref="IsDriverServiceRunningAsync"/>.
     /// </summary>
     public static bool IsDriverServiceRunning()
     {
@@ -134,8 +188,8 @@ public static class UpdateElevationPolicy
                 }
             };
             query.Start();
-            // ═══ Ревью 5: сначала ограниченное ожидание, и только затем чтение уже закрытого потока —
-            // блокирующего чтения вывода живого процесса нет (AGENTS 02-ASYNC). ═══
+            // ═══ Ревью 5: сначала ограниченное ожидание, и только затем чтение уже закрытого потока.
+            // Для обновления используется асинхронная IsDriverServiceRunningAsync (ревью 8). ═══
             var exited = query.WaitForExit(5000);
             var output = exited ? query.StandardOutput.ReadToEnd() : string.Empty;
             if (!exited)

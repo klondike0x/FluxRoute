@@ -357,12 +357,22 @@ public partial class App : Application
     /// </summary>
     private Core.Helpers.ApplicationShutdownCoordinator CreateShutdownCoordinator(
         Func<string, TimeSpan, Task> stopHostAsync,
-        Action<Exception> onError) =>
+        Action<Exception> onError,
+        bool releaseSingleInstanceExplicitly = true) =>
         new(
             StopBackgroundOperationsAsync,
             () => stopHostAsync("FluxRoute application host", TimeSpan.FromSeconds(5)),
-            ReleaseSingleInstance,
+            releaseSingleInstanceExplicitly ? ReleaseSingleInstance : NoOpInstanceRelease,
             onError);
+
+    /// <summary>
+    /// Заглушка освобождения единственного экземпляра для аварийного пути: блокировку освобождает
+    /// операционная система при завершении процесса — это гарантирует, что новая копия не увидит
+    /// себя единственной, пока старый процесс ещё жив (ревью 8).
+    /// </summary>
+    private static void NoOpInstanceRelease()
+    {
+    }
 
     /// <summary>
     /// Отменяет фоновые операции приложения (восстановление DoH) и ограниченно ждёт их завершения,
@@ -577,10 +587,13 @@ public partial class App : Application
                 Log.Warning("Application exit without prior host stop — stopping host in background.");
                 _host = null;
                 _hostStopped = true;
-                // ═══ Ревью 6: OnExit не может использовать await, но и завершать процесс раньше
-                // остановки сервисов нельзя. Ждём ограниченное время синхронным событием
-                // (не Task.Wait/.Result), поэтому TG-прокси и хост успевают остановиться. ═══
-                using var servicesStopped = new ManualResetEventSlim(initialState: false);
+                // ═══ Ревью 8: OnExit не блокирует UI-поток (AGENTS 02-ASYNC) и не ждёт завершения
+                // фоновой остановки. Порядок гарантируется иначе: единственный экземпляр в этом пути
+                // НЕ освобождается нами — блокировку снимает операционная система при завершении
+                // процесса, поэтому новая копия не может начать работу раньше, чем закончится
+                // остановка старой. В штатных путях (закрытие окна, трей, меню, обновление)
+                // последовательность «TG-прокси → хост → освобождение» ожидается явно. ═══
+                Log.Warning("Аварийное завершение: остановка сервисов выполняется в фоне без блокировки UI.");
 
                 _ = Task.Run(async () =>
                 {
@@ -588,7 +601,8 @@ public partial class App : Application
                     {
                         var coordinator = CreateShutdownCoordinator(
                             (_, timeout) => host.StopAsync(timeout),
-                            ex => Log.Error(ex, "Фоновая остановка хоста завершилась ошибкой."));
+                            ex => Log.Error(ex, "Фоновая остановка хоста завершилась ошибкой."),
+                            releaseSingleInstanceExplicitly: false);
 
                         // ═══ Ревью 5: в аварийном пути тоже останавливаем TG-прокси с draining. ═══
                         var hook = ShutdownPreparationHook;
@@ -613,18 +627,8 @@ public partial class App : Application
                     finally
                     {
                         try { host.Dispose(); } catch { }
-                        try { servicesStopped.Set(); } catch (ObjectDisposedException) { }
                     }
                 });
-
-                if (!servicesStopped.Wait(TimeSpan.FromSeconds(8)))
-                {
-                    Log.Warning("Остановка сервисов при выходе не завершилась за 8 с — процесс завершается.");
-                }
-                else
-                {
-                    Log.Information("Сервисы остановлены до завершения процесса.");
-                }
             }
             else if (host is null)
             {

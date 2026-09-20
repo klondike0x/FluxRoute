@@ -58,17 +58,43 @@ public sealed class RealGpgFactAttribute : FactAttribute
             var home = Path.Combine(directory, "gnupg");
             Directory.CreateDirectory(home);
 
-            var runner = new ProcessRunner();
-            var result = runner
-                .RunAsync(gpgPath, ["--homedir", GpgSignatureVerifier.ToGpgPath(home, gpgPath), "--batch", "--generate-key",
-                    GpgSignatureVerifier.ToGpgPath(batchFile, gpgPath)], CancellationToken.None)
-                .GetAwaiter()
-                .GetResult();
-
-            if (result.ExitCode != 0)
+            // ═══ Ревью 8: проба синхронная, но без async-примитивов (AGENTS 02-ASYNC): запускаем
+            // процесс, ограниченно ждём завершения и читаем уже закрытые потоки. ═══
+            var startInfo = new System.Diagnostics.ProcessStartInfo(gpgPath)
             {
-                var details = string.IsNullOrWhiteSpace(result.StandardError) ? "без подробностей" : result.StandardError.Trim();
-                return $"окружение не позволяет выполнить реальную криптографию gpg (exit {result.ExitCode}: {details}); "
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            foreach (var argument in new[]
+                     {
+                         "--homedir", GpgSignatureVerifier.ToGpgPath(home, gpgPath), "--batch", "--generate-key",
+                         GpgSignatureVerifier.ToGpgPath(batchFile, gpgPath)
+                     })
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
+            using var probe = System.Diagnostics.Process.Start(startInfo);
+            if (probe is null)
+                return $"не удалось запустить gpg ({gpgPath}); для обязательной проверки задайте {RequireEnvironmentVariable}=1.";
+
+            var exited = probe.WaitForExit(30_000);
+            if (!exited)
+            {
+                try { probe.Kill(entireProcessTree: true); } catch { }
+                return $"gpg не завершил генерацию ключа за 30 с; для обязательной проверки задайте {RequireEnvironmentVariable}=1.";
+            }
+
+            var output = probe.StandardOutput.ReadToEnd();
+            _ = output;
+            var standardError = probe.StandardError.ReadToEnd();
+
+            if (probe.ExitCode != 0)
+            {
+                var details = string.IsNullOrWhiteSpace(standardError) ? "без подробностей" : standardError.Trim();
+                return $"окружение не позволяет выполнить реальную криптографию gpg (exit {probe.ExitCode}: {details}); "
                     + $"для обязательной проверки задайте {RequireEnvironmentVariable}=1.";
             }
 
