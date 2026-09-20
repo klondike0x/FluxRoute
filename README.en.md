@@ -380,8 +380,10 @@ taskkill /PID <number> /F
 
 ## ⚠️ Known Limitations
 
-- When changing the DoH provider, FluxRoute may occasionally require applying the settings again or restarting the app. See [issue #90](https://github.com/klondike0x/FluxRoute/issues/90).
+- If a previous FluxRoute session was interrupted while applying DoH, the app tries to restore the previous DNS settings on the next start. A failed restore no longer blocks startup (issues #90, #105), but fixing DNS may still require running the app as administrator.
 - Starting network protection through `winws.exe` and WinDivert may require administrator privileges. The GUI itself can run without elevation.
+- Elevation on autostart is only possible through Task Scheduler: FluxRoute creates a highest-privileges task and does not show a UAC prompt at logon (issue #103).
+- App updates are verified against the release manifest `SHA256SUMS.txt` (plus its GPG signature when `gpg` is available); engine updates use a trusted version list (`installer/flowseal-pin.json`) — versions outside the list are refused, and the TOFU mode requires an explicit setting. See [docs/updates.md](docs/updates.md).
 - Diagnostic bundles may contain settings, logs, and system information. Review the archive and remove sensitive data before sharing it with developers.
 - Mods can run `.bat`, `.exe`, `.ps1`, and `.py` files with the current user's privileges. Install mods only from trusted sources.
 
