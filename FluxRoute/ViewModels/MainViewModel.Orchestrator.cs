@@ -327,10 +327,16 @@ public partial class MainViewModel
         if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
             return;
 
+        // ═══ v1.7.2 (ревью 2): переключение профиля — автоматический перезапуск защиты.
+        // Барьер проверяется внутри UI-callback (см. StartOnUi), поэтому Stop пользователя
+        // отменяет переключение, даже если он нажат во время задержки.
+
+        var switchGeneration = _protectionLifecycle.Generation;
+
         void SwitchOnUi()
         {
             _suppressOrchestratorStop = true;
-            Stop();
+            switchGeneration = StopProtection(userInitiated: false);
             _suppressOrchestratorStop = false;
             if (profile is not null)
             {
@@ -348,16 +354,20 @@ public partial class MainViewModel
         // Даём время на завершение WinDivert и winws.exe
         await Task.Delay(1500).ConfigureAwait(false);
 
-        void StartOnUi()
-        {
-            if (profile is not null)
-                Start();
-        }
+        if (profile is null)
+            return;
 
-        if (dispatcher.CheckAccess())
-            StartOnUi();
-        else
-            await dispatcher.InvokeAsync(StartOnUi).Task.ConfigureAwait(false);
+        // ═══ v1.7.2 (ревью 2): барьер и предохранитель проверяются внутри UI-callback общего
+        // пути автозапуска (сам метод уходит на диспетчер), поэтому Stop пользователя, нажатый
+        // за время задержки, отменяет переключение. Внутри сканирования/Auto-Tune перезапусков
+        // много по замыслу — для них отдельный (пакетный) бюджет предохранителя.
+        var kind = IsScanning ? ProtectionRestartKind.Batch : ProtectionRestartKind.Interactive;
+        var started = await StartProtectionAutomaticallyAsync(
+                switchGeneration, kind, "переключение профиля ИИ")
+            .ConfigureAwait(false);
+
+        if (!started)
+            AddOrchestratorLog($"[{DateTime.Now:HH:mm:ss}] ⏹ Переключение профиля не применило защиту (отменено стражем).");
     }
 
     private Task UpdateProfileScoreAsync(string fileName, int score)
@@ -497,24 +507,23 @@ public partial class MainViewModel
             _ = dispatcher.InvokeAsync(() => Logs.Add(message));
     }
 
-    private Task EnsureProtectionRunningAsync()
+    /// <summary>
+    /// Возвращает защиту в рабочее состояние после операций ИИ (issue #99, ревью 2).
+    /// Идёт через общий барьер: если пользователь нажал Stop, защита не поднимается.
+    /// </summary>
+    private async Task EnsureProtectionRunningAsync()
     {
-        var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
-            return Task.CompletedTask;
+        if (SelectedProfile is null || IsTrackedProcessRunning())
+            return;
 
-        void EnsureOnUi()
-        {
-            if (SelectedProfile is not null && !IsTrackedProcessRunning())
-                Start();
-        }
-
-        if (dispatcher.CheckAccess())
-        {
-            EnsureOnUi();
-            return Task.CompletedTask;
-        }
-        return dispatcher.InvokeAsync(EnsureOnUi).Task;
+        // Внутри сканирования/Auto-Tune подъём защиты — часть пакетной операции.
+        var kind = IsScanning ? ProtectionRestartKind.Batch : ProtectionRestartKind.Interactive;
+        await StartProtectionAutomaticallyAsync(
+                _protectionLifecycle.Generation,
+                kind,
+                "восстановление состояния после операции ИИ",
+                precondition: () => SelectedProfile is not null && !IsTrackedProcessRunning())
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -522,13 +531,13 @@ public partial class MainViewModel
     /// коллекции журнала и наблюдаемые свойства, поэтому вызывать его с пула потоков нельзя — только
     /// через диспетчер (Codex P1, ревью #76).
     /// </summary>
-    private Task StopOnUiAsync()
+    private Task StopOnUiAsync(bool userInitiated = false)
     {
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is null)
         {
             // Приложения нет (хедлесс-прогон) — значит, нет и UI-потока, который можно нарушить.
-            Stop();
+            StopProtection(userInitiated);
             return Task.CompletedTask;
         }
 
@@ -537,10 +546,10 @@ public partial class MainViewModel
 
         if (dispatcher.CheckAccess())
         {
-            Stop();
+            StopProtection(userInitiated);
             return Task.CompletedTask;
         }
-        return dispatcher.InvokeAsync(Stop).Task;
+        return dispatcher.InvokeAsync(() => StopProtection(userInitiated)).Task;
     }
 
     /// <summary>
@@ -1231,8 +1240,11 @@ public partial class MainViewModel
             {
                 Logs.Add("[Оркестратор] Переход в ручной режим — перезапуск Zapret...");
                 _suppressOrchestratorStop = true;
-                Stop();
+                StopProtection(userInitiated: false);
                 _suppressOrchestratorStop = false;
+
+                // Переключение режима оркестратора инициировал пользователь: предохранитель частоты
+                // здесь не нужен, но устаревший запуск после Stop всё равно отсекается поколением.
                 Start();
             }
         }
@@ -1482,7 +1494,19 @@ public partial class MainViewModel
 
                     // Возвращаем защиту в исходное состояние запущенности на новом профиле.
                     if (wasRunning && SelectedProfile is not null && !IsTrackedProcessRunning())
-                        Start();
+                    {
+                        // ═══ v1.7.2 (ревью 2): подъём защиты после очистки эволюций — автоматический
+                        // перезапуск, поэтому он проходит через общий барьер и предохранитель частоты.
+                        var purgeStarted = await StartProtectionAutomaticallyAsync(
+                            _protectionLifecycle.Generation,
+                            ProtectionRestartKind.Interactive,
+                            "подъём защиты после очистки эволюций",
+                            precondition: () => SelectedProfile is not null && !IsTrackedProcessRunning())
+                            .ConfigureAwait(true);
+
+                        if (!purgeStarted)
+                            AddOrchestratorLog($"[{DateTime.Now:HH:mm:ss}] ⏹ Подъём защиты после очистки эволюций отменён.");
+                    }
                 }
             }
             finally
@@ -1623,11 +1647,16 @@ public partial class MainViewModel
                         // Перезапускаем защиту если она была запущена
                         if (IsRunning)
                         {
-                            Stop();
-                            _ = Task.Delay(1000).ContinueWith(_ =>
-                            {
-                                Application.Current?.Dispatcher.Invoke(Start);
-                            });
+                            // ═══ v1.7.2 (ревью 2): сценарий триггера помнит поколение, а барьер
+                            // проверяется внутри UI-callback общего пути автозапуска.
+                            var triggerGeneration = StopProtection(userInitiated: false);
+                            _ = Task.Delay(1000).ContinueWith(
+                                async _ => await StartProtectionAutomaticallyAsync(
+                                        triggerGeneration,
+                                        ProtectionRestartKind.Interactive,
+                                        "возврат пресета после триггера")
+                                    .ConfigureAwait(false),
+                                TaskScheduler.Default);
                         }
                     }
                     _profileBeforeTrigger = null;

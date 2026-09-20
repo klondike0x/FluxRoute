@@ -133,8 +133,14 @@ public static class ProfileBatLauncher
         }
     }
 
-    public static Process StartWinws(WinwsLaunchPlan plan)
+    /// <summary>
+    /// Параметры запуска winws.exe. Вынесено отдельно, чтобы тест проверял перенаправление вывода
+    /// без реального запуска движка (issue #100, ревью 1.7.2).
+    /// </summary>
+    public static ProcessStartInfo CreateWinwsStartInfo(WinwsLaunchPlan plan)
     {
+        ArgumentNullException.ThrowIfNull(plan);
+
         var psi = new ProcessStartInfo
         {
             FileName = plan.ExecutablePath,
@@ -142,12 +148,48 @@ public static class ProfileBatLauncher
             UseShellExecute = false,
             CreateNoWindow = true,
             WindowStyle = ProcessWindowStyle.Hidden,
+            // ═══ v1.7.2 (issue #100): без перехвата вывода причина отказа winws.exe (например,
+            // недоступный драйвер WinDivert) терялась — в журнале оставалось только «процесс
+            // завершился». Читает потоки вызывающая сторона, иначе буфер переполнится.
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
         };
 
         foreach (var arg in plan.Arguments)
             psi.ArgumentList.Add(arg);
 
+        return psi;
+    }
+
+    public static Process StartWinws(WinwsLaunchPlan plan)
+    {
+        var psi = CreateWinwsStartInfo(plan);
         return Process.Start(psi) ?? throw new InvalidOperationException("Process.Start вернул null для winws.exe.");
+    }
+
+    /// <summary>
+    /// Совместимый запуск профиля через cmd.exe (issue #100, ревью 1.7.2).
+    /// Вывод перенаправляется: без этого причина отказа winws.exe, запущенного BAT-файлом,
+    /// терялась — в журнале оставалось только «процесс завершился».
+    /// </summary>
+    /// <param name="profileBatPath">Путь к BAT-профилю.</param>
+    /// <param name="engineDir">Рабочий каталог движка.</param>
+    public static ProcessStartInfo CreateFallbackStartInfo(string profileBatPath, string engineDir)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(profileBatPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(engineDir);
+
+        return new ProcessStartInfo
+        {
+            FileName = "cmd.exe",
+            Arguments = $"/c \"{profileBatPath}\"",
+            WorkingDirectory = engineDir,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
     }
 
     public static void PrepareRuntime(string engineDir)

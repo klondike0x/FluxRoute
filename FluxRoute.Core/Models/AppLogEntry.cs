@@ -11,7 +11,10 @@ public enum AppLogCategory
     TgProxy,
     Updater,
     Service,
-    Error
+    Error,
+
+    /// <summary>События движка zapret/winws и драйвера WinDivert (issue #101).</summary>
+    Zapret
 }
 
 public enum AppLogLevel
@@ -30,17 +33,25 @@ public sealed class AppLogEntry
 
     public string TimeText => Timestamp.ToLocalTime().ToString("HH:mm:ss");
 
-    public string CategoryText => Category switch
+    public string CategoryText => GetCategoryText(Category);
+
+    /// <summary>
+    /// Отображаемое имя категории. События движка zapret/winws больше не подписываются «ИИ»:
+    /// раньше запуск и остановка winws.exe попадали в категорию ИИ, и по журналу нельзя было
+    /// понять, что происходило с защитой (issue #101).
+    /// </summary>
+    public static string GetCategoryText(AppLogCategory category) => category switch
     {
         AppLogCategory.App => "Приложение",
         AppLogCategory.Orchestrator => "Оркестратор",
         AppLogCategory.ProfileScan => "ИИ",
-        AppLogCategory.Process => "ИИ",
+        AppLogCategory.Process => "Zapret",
         AppLogCategory.TgProxy => "TG Proxy",
         AppLogCategory.Updater => "Обновления",
         AppLogCategory.Service => "Сервис",
         AppLogCategory.Error => "Ошибки",
-        _ => Category.ToString()
+        AppLogCategory.Zapret => "Zapret",
+        _ => category.ToString()
     };
 
     public string LevelText => Level switch
