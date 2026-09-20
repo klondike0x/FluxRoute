@@ -28,6 +28,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
     private readonly Action<string> _addAppLog;
     private readonly Action<string> _addRecentLog;
     private readonly Func<HostlistPendingEditsResult> _requestApplicationShutdown;
+    private readonly Func<Task> _completeShutdownAsync;
 
     private UpdateInfo? _pendingUpdate;
     private AppUpdateInfo? _pendingAppUpdate;
@@ -61,7 +62,8 @@ public sealed partial class UpdatesViewModel : ObservableObject
         Action refreshDiagnostics,
         Action<string> addAppLog,
         Action<string> addRecentLog,
-        Func<HostlistPendingEditsResult> requestApplicationShutdown)
+        Func<HostlistPendingEditsResult> requestApplicationShutdown,
+        Func<Task>? completeShutdownAsync = null)
     {
         _updater = updater;
         _appUpdater = appUpdater;
@@ -75,6 +77,8 @@ public sealed partial class UpdatesViewModel : ObservableObject
         _addAppLog = addAppLog;
         _addRecentLog = addRecentLog;
         _requestApplicationShutdown = requestApplicationShutdown;
+        // ═══ Ревью 6: путь обновления ждёт общую операцию завершения (draining → хост → экземпляр). ═══
+        _completeShutdownAsync = completeShutdownAsync ?? (() => App.PrepareShutdownAsync());
 
         CurrentAppVersion = _appUpdater.GetCurrentVersion();
     }
@@ -345,17 +349,11 @@ public sealed partial class UpdatesViewModel : ObservableObject
                     break;
             }
 
-            // ═══ Ревью 2: останавливаем хост асинхронно перед завершением, чтобы к моменту
-            // Shutdown сервисы были освобождены, а мьютекс отпущен. ═══
-            var dispatcher = Application.Current?.Dispatcher;
-            if (dispatcher is not null)
-            {
-                await dispatcher.InvokeAsync(async () =>
-                {
-                    await App.PrepareShutdownAsync().ConfigureAwait(true);
-                    Application.Current?.Shutdown();
-                }).Task.Unwrap().ConfigureAwait(true);
-            }
+            // ═══ Ревью 6: путь обновления ждёт ТУ ЖЕ операцию завершения, что и закрытие окна:
+            // draining TG-прокси → остановка хоста → освобождение экземпляра → закрытие приложения.
+            // Отдельный вызов PrepareShutdownAsync отсюда убран — он мог остановить хост раньше
+            // окончания draining. ═══
+            await _completeShutdownAsync().ConfigureAwait(true);
         }
         else
         {

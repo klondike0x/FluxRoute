@@ -51,27 +51,47 @@ public partial class MainViewModel : ObservableObject
 
         IsApplicationShutdownRequested = true;
 
-        // ═══ Ревью 5: единственная точка входа для всех путей завершения (кнопка, трей, обновление
-        // приложения). Раньше путь обновления (UpdatesViewModel) завершал процесс без остановки
-        // TG-прокси, поэтому сессии не дожидались draining. ═══
-        BeginShutdownSequence();
+        // ═══ Ревью 5–6: единственная точка входа для всех путей завершения (кнопка, трей, обновление
+        // приложения). Завершение — ОДНА разделяемая операция: любой вызывающий ждёт её же,
+        // поэтому «draining TG-прокси → остановка хоста → освобождение экземпляра» не может быть
+        // обойдён параллельным вызовом. ═══
+        _ = EnsureShutdownStartedAsync();
         return outcome;
     }
 
     /// <summary>
-    /// Запускает последовательное завершение: TG-прокси с draining → остановка хоста → освобождение
-    /// единственного экземпляра → закрытие приложения. Повторные вызовы игнорируются.
+    /// Возвращает общую операцию завершения, создавая её при первом вызове. Повторные вызовы из
+    /// любого потока и любого пути получают ту же задачу — гонки «второй путь увидел null и остановил
+    /// хост раньше draining» больше нет (ревью 6).
     /// </summary>
-    public void BeginShutdownSequence()
+    public Task EnsureShutdownStartedAsync()
     {
-        if (Interlocked.Exchange(ref _shutdownSequenceStarted, 1) == 1)
-            return;
+        lock (_shutdownSync)
+        {
+            return _shutdownTask ??= RunShutdownOnUiThreadAsync();
+        }
+    }
 
-        _ = ShutdownApplicationAsync();
+    /// <summary>Запускает завершение (совместимая точка входа для обработчиков событий).</summary>
+    public void BeginShutdownSequence() => _ = EnsureShutdownStartedAsync();
+
+    /// <summary>
+    /// Выполняет последовательность завершения на UI-потоке: состояние ViewModel меняется там же,
+    /// где и обычно, поэтому нет обновления привязанных свойств из чужого потока.
+    /// </summary>
+    private Task RunShutdownOnUiThreadAsync()
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess())
+            return ShutdownApplicationAsync();
+
+        return dispatcher.InvokeAsync(ShutdownApplicationAsync).Task.Unwrap();
     }
 
     private async Task ShutdownApplicationAsync()
     {
+        Interlocked.Increment(ref _shutdownSequenceRuns);
+
         try
         {
             await StopTgProxyOnExitAsync().ConfigureAwait(true);
@@ -93,7 +113,12 @@ public partial class MainViewModel : ObservableObject
         Application.Current?.Shutdown();
     }
 
-    private int _shutdownSequenceStarted;
+    private readonly object _shutdownSync = new();
+    private Task? _shutdownTask;
+    private int _shutdownSequenceRuns;
+
+    /// <summary>Сколько раз реально выполнялась последовательность завершения (для тестов).</summary>
+    internal int ShutdownSequenceRuns => Volatile.Read(ref _shutdownSequenceRuns);
 
     /// <summary>
     /// Сохраняет незаписанные правки хостлистов перед программным завершением. Путь обновления может
@@ -575,7 +600,7 @@ public partial class MainViewModel : ObservableObject
             // и только затем завершаем приложение. ═══
             RequestApplicationShutdown();
 
-            await ShutdownApplicationAsync().ConfigureAwait(true);
+            await EnsureShutdownStartedAsync().ConfigureAwait(true);
         }
     }
 
@@ -589,10 +614,10 @@ public partial class MainViewModel : ObservableObject
     public async Task ConfirmCloseAsync()
     {
         // Последовательность завершения общая для всех путей: TG-прокси (draining) → хост →
-        // освобождение единственного экземпляра → закрытие приложения (ревью 4–5).
+        // освобождение единственного экземпляра → закрытие приложения (ревью 4–6).
         RequestApplicationShutdown();
 
-        await ShutdownApplicationAsync().ConfigureAwait(true);
+        await EnsureShutdownStartedAsync().ConfigureAwait(true);
     }
 
     /// <summary>Признак того, что приложение завершается (запуск защиты после этого запрещён).</summary>
@@ -1499,7 +1524,8 @@ public partial class MainViewModel : ObservableObject
             refreshDiagnostics: RefreshDiagnostics,
             addAppLog: msg => Logs.Add(msg),
             addRecentLog: AddToRecentLogs,
-            requestApplicationShutdown: RequestApplicationShutdown);
+            requestApplicationShutdown: RequestApplicationShutdown,
+            completeShutdownAsync: EnsureShutdownStartedAsync);
 
         Diagnostics.PropertyChanged += (_, e) => OnPropertyChanged(e.PropertyName);
         Service.PropertyChanged += (_, e) =>

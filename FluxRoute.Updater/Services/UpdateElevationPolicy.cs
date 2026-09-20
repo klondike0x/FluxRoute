@@ -92,7 +92,8 @@ public static class UpdateElevationPolicy
     /// Осталась ли защита, которую BAT не снимёт без прав: процесс движка ИЛИ служба драйвера
     /// WinDivert. Именно эта связка решает, нужен ли `runas` (Codex P1, ревью #76).
     /// </summary>
-    public static bool IsProtectionRunning() => IsProtectionRunning(IsEngineProcessRunning, IsDriverServiceRunning);
+    public static bool IsProtectionRunning(string engineDirectory) =>
+        IsProtectionRunning(() => IsEngineProcessRunning(engineDirectory), IsDriverServiceRunning);
 
     /// <summary>
     /// Та же проверка с инжектируемыми зондами — чтобы тест фиксировал именно состав защиты:
@@ -106,8 +107,14 @@ public static class UpdateElevationPolicy
         return engineProcessProbe() || driverServiceProbe();
     }
 
-    /// <summary>Остались ли запущенные процессы движка или драйвера WinDivert.</summary>
-    public static bool IsEngineProcessRunning()
+    /// <summary>
+    /// Остались ли запущенные процессы движка FluxRoute (только свои — по каталогу установки)
+    /// или драйвер WinDivert (ревью 6: чужие <c>winws.exe</c> больше не влияют на решение об UAC).
+    /// </summary>
+    public static bool IsEngineProcessRunning(string engineDirectory) =>
+        OwnedProcessPolicy.AnyOwnedRunning(engineDirectory);
+
+    private static bool IsEngineProcessRunningByName()
     {
         foreach (var name in EngineProcessNames)
         {

@@ -110,39 +110,21 @@ public static class PendingFileUpdates
         if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             return false;
 
-        // Символические и жёсткие ссылки: замена файла по такой ссылке увела бы запись за пределы engine/.
-        if (HasReparsePoint(engineRoot, full))
+        // ═══ Ревью 6: проверяем и сам каталог движка (junction/symlink в пути), и целевой файл —
+        // символические ссылки, junction-точки и жёсткие ссылки (последние не помечены ReparsePoint). ═══
+        if (FileLinkInspector.HasReparsePointInPath(engineRoot))
+            return false;
+
+        if (FileLinkInspector.HasReparsePointInPath(full))
+            return false;
+
+        if (FileLinkInspector.HasExtraHardLinks(full))
             return false;
 
         return true;
     }
 
-    private static bool HasReparsePoint(string engineRoot, string fullPath)
-    {
-        try
-        {
-            var current = engineRoot;
 
-            foreach (var segment in Path.GetRelativePath(engineRoot, fullPath).Split(Path.DirectorySeparatorChar))
-            {
-                current = Path.Combine(current, segment);
-
-                if (!File.Exists(current) && !Directory.Exists(current))
-                    continue;
-
-                var attributes = File.GetAttributes(current);
-                if ((attributes & FileAttributes.ReparsePoint) != 0)
-                    return true;
-            }
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            // Не удалось прочитать атрибуты — считаем путь небезопасным.
-            return true;
-        }
-
-        return false;
-    }
 
     /// <summary>
     /// Применяет отложенные файлы: заменяет занятые ранее файлы, если они уже свободны.

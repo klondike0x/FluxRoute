@@ -63,13 +63,19 @@ public class AppUpdaterService : IAppUpdaterService
     private DateTime _cacheExpiresAt = DateTime.MinValue;
 
     private readonly ISignatureVerifier _signatureVerifier;
+    private readonly Func<string> _getPublicKeyPath;
 
-    public AppUpdaterService(IHttpClientFactory httpClientFactory, ISignatureVerifier? signatureVerifier = null)
+    public AppUpdaterService(
+        IHttpClientFactory httpClientFactory,
+        ISignatureVerifier? signatureVerifier = null,
+        Func<string>? getPublicKeyPath = null)
     {
         _httpClientFactory = httpClientFactory;
 
         // ═══ Ревью 3: подпись манифеста релиза проверяется, когда это возможно (gpg + ключ + .asc). ═══
         _signatureVerifier = signatureVerifier ?? new GpgSignatureVerifier();
+        _getPublicKeyPath = getPublicKeyPath
+            ?? (() => Path.Combine(AppContext.BaseDirectory, UpdateSignaturePolicy.PublicKeyFileName));
     }
 
     /// <summary>Fallback для дизайнера / тестов.</summary>
@@ -409,7 +415,7 @@ public class AppUpdaterService : IAppUpdaterService
         CancellationToken ct)
     {
         var gpgPath = _signatureVerifier.GpgPath;
-        var publicKeyPath = Path.Combine(AppContext.BaseDirectory, UpdateSignaturePolicy.PublicKeyFileName);
+        var publicKeyPath = _getPublicKeyPath();
 
         if (!UpdateSignaturePolicy.IsVerificationAvailable(gpgPath, publicKeyPath)
             || !await _signatureVerifier.IsUsableAsync(ct).ConfigureAwait(false))
@@ -489,7 +495,7 @@ public class AppUpdaterService : IAppUpdaterService
     /// ═══ v1.7.2 (ревью): раньше хеш только печатался в журнал. Теперь несовпадение или отсутствие
     /// манифеста означает отказ от установки — обновление не применяется.
     /// </summary>
-    private async Task<(bool ok, string? error)> VerifyArtifactIntegrityAsync(
+    internal async Task<(bool ok, string? error)> VerifyArtifactIntegrityAsync(
         AppUpdateInfo update,
         string artifactFileName,
         string actualHash,
@@ -787,10 +793,12 @@ public class AppUpdaterService : IAppUpdaterService
             // молча запустит прежнюю версию, хотя UI уже отрапортовал успех (Codex P1, ревью #76).
             // ═══ Ревью 4: только свои процессы движка; общая служба WinDivert не останавливается. ═══
             UpdateElevationPolicy.StopEnginesBestEffort(OwnedProcessPolicy.GetEngineDirectory(exeDir), onProgress);
+            // ═══ Ревью 6: проверяем только свои процессы движка (по каталогу установки). ═══
+            var launcherEngineDirectory = OwnedProcessPolicy.GetEngineDirectory(exeDir);
             var launch = UpdateElevationPolicy.PreparePortableLaunch(
                 batPath,
                 UpdateElevationPolicy.IsProcessElevated,
-                UpdateElevationPolicy.IsProtectionRunning);
+                () => UpdateElevationPolicy.IsProtectionRunning(launcherEngineDirectory));
 
             onProgress(string.Equals(launch.Verb, "runas", StringComparison.Ordinal)
                 ? "🔐 Защита запущена с правами администратора — запрашиваем права для её остановки..."

@@ -331,20 +331,18 @@ public partial class App : Application
     /// </summary>
     private async Task RelaunchElevatedAfterHostStopAsync(string[] arguments)
     {
-        try
-        {
-            await StopHostAsync().ConfigureAwait(true);
+        // ═══ Ревью 6: последовательность вынесена в тестируемый компонент — «остановить хост и
+        // сервисы (освободив единственный экземпляр) → запустить копию с правами → выйти». ═══
+        var coordinator = new Core.Helpers.ElevationRelaunchCoordinator(
+            () => RestartAsAdmin(arguments),
+            StopHostAsync,
+            Shutdown,
+            ex => Log.Error(ex, "Не удалось перезапустить приложение с правами администратора."));
 
-            if (!RestartAsAdmin(arguments))
-                Log.Warning("Administrator elevation was cancelled or failed after shutdown.");
+        await coordinator.RunAsync().ConfigureAwait(true);
 
-            Shutdown();
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            Log.Error(ex, "Не удалось перезапустить приложение с правами администратора.");
-            Shutdown();
-        }
+        if (!coordinator.ElevatedCopyStarted)
+            Log.Warning("Administrator elevation was cancelled or failed after shutdown.");
     }
 
     /// <summary>
@@ -579,12 +577,15 @@ public partial class App : Application
                 Log.Warning("Application exit without prior host stop — stopping host in background.");
                 _host = null;
                 _hostStopped = true;
+                // ═══ Ревью 6: OnExit не может использовать await, но и завершать процесс раньше
+                // остановки сервисов нельзя. Ждём ограниченное время синхронным событием
+                // (не Task.Wait/.Result), поэтому TG-прокси и хост успевают остановиться. ═══
+                using var servicesStopped = new ManualResetEventSlim(initialState: false);
+
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        // ═══ Ревью 4: та же последовательность, что и в штатном пути (фоновые операции
-                        // → хост → освобождение экземпляра), и освобождение не привязано к потоку. ═══
                         var coordinator = CreateShutdownCoordinator(
                             (_, timeout) => host.StopAsync(timeout),
                             ex => Log.Error(ex, "Фоновая остановка хоста завершилась ошибкой."));
@@ -612,8 +613,18 @@ public partial class App : Application
                     finally
                     {
                         try { host.Dispose(); } catch { }
+                        try { servicesStopped.Set(); } catch (ObjectDisposedException) { }
                     }
                 });
+
+                if (!servicesStopped.Wait(TimeSpan.FromSeconds(8)))
+                {
+                    Log.Warning("Остановка сервисов при выходе не завершилась за 8 с — процесс завершается.");
+                }
+                else
+                {
+                    Log.Information("Сервисы остановлены до завершения процесса.");
+                }
             }
             else if (host is null)
             {
