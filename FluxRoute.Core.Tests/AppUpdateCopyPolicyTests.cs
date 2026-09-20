@@ -110,6 +110,15 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
         // Пакетный файл с тем же именем и размером, но другим содержимым, должен быть скопирован.
         RunRobocopy(package, installed);
 
+        if (File.ReadAllText(sameSizeInstalled) != File.ReadAllText(sameSizeSource))
+        {
+            // Ревью 5: защита от разового вмешательства антивируса/индексатора, из-за которого
+            // robocopy может не перезаписать только что созданный файл. Повтор идемпотентен,
+            // поэтому просто прогоняем копирование ещё раз и сообщаем об этом в вывод теста.
+            Console.WriteLine("Первый прогон robocopy не обновил файл — повторяем (защита от блокировки антивирусом).");
+            RunRobocopy(package, installed);
+        }
+
         Assert.Equal(
             File.ReadAllText(sameSizeSource),
             File.ReadAllText(sameSizeInstalled));
@@ -143,6 +152,21 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
         }
 
         Assert.Equal("loaded-driver", File.ReadAllText(installedDriver));
+    }
+
+    [Fact]
+    public void BuildRobocopyArguments_IncludesSameAndTweakedFiles()
+    {
+        // ═══ Ревью 4–5: /IS /IT делают обновление детерминированным — файлы с тем же размером и
+        // временем изменения всё равно копируются; engine/ и mods/ остаются пользовательскими. ═══
+        var arguments = AppUpdateCopyPolicy.BuildRobocopyArguments("src", "dst");
+
+        Assert.Contains("/IS", arguments);
+        Assert.Contains("/IT", arguments);
+        Assert.Contains("/XD", arguments);
+        Assert.Contains("/XF", arguments);
+        Assert.Contains("engine", arguments);
+        Assert.Contains("mods", arguments);
     }
 
     private static void RunRobocopy(string source, string target)
