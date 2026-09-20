@@ -171,12 +171,18 @@ public static class PendingFileUpdates
 
             try
             {
-                if (File.Exists(target))
-                    File.Replace(staged, target, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                if (TryReplaceFromStaged(staged, target))
+                {
+                    applied++;
+                }
                 else
-                    File.Move(staged, target);
-
-                applied++;
+                {
+                    // Файл уже заменён кем-то другим — считаем запись выполненной, чтобы не зацикливаться.
+                    if (!File.Exists(staged))
+                        applied++;
+                    else
+                        rejected.Add(relative);
+                }
             }
             catch (IOException)
             {
@@ -190,6 +196,59 @@ public static class PendingFileUpdates
 
         WriteMarker(engineDirectory, remaining);
         return new PendingFilesResult(applied, remaining, rejected);
+    }
+
+    /// <summary>
+    /// Заменяет целевой файл содержимым отложенного (ревью 9).
+    ///
+    /// Отложенный файл открывается с <see cref="FileShare.Read"/>: пока он удерживается, подменить его
+    /// по пути нельзя, поэтому проверка ссылок и копирование относятся к одному и тому же файлу.
+    /// Запись выполняется во временный файл рядом с целью и затем атомарно переименовывается, поэтому
+    /// целевой файл никогда не бывает частично записанным.
+    /// </summary>
+    private static bool TryReplaceFromStaged(string staged, string target)
+    {
+        var source = new FileStream(staged, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+        // Проверка по уже открытому дескриптору: число жёстких ссылок и обычность файла.
+        if (FileLinkInspector.HasExtraHardLinks(staged) || FileLinkInspector.HasReparsePointInPath(staged))
+            return false;
+
+        var temporary = target + ".replacement";
+        try
+        {
+            // Копирование выполняется, пока исходный файл удерживается открытым.
+            using (var destination = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                source.CopyTo(destination);
+                destination.Flush(flushToDisk: true);
+            }
+        }
+        finally
+        {
+            // ═══ Удерживающий дескриптор закрывается до переименования: иначе удалить отложенный файл
+            // нельзя (он открыт без FileShare.Delete), а замена осталась бы неприменённой. ═══
+            source.Dispose();
+        }
+
+        try
+        {
+            File.Move(temporary, target, overwrite: true);
+            File.Delete(staged);
+            return true;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(temporary))
+                    File.Delete(temporary);
+            }
+            catch (IOException)
+            {
+                // Временный файл останется до следующего запуска — это не влияет на результат замены.
+            }
+        }
     }
 
     /// <summary>Сохраняет отложенную версию файла и отмечает его в маркере.</summary>

@@ -346,6 +346,35 @@ public partial class App : Application
     }
 
     /// <summary>
+    /// Аварийная остановка: сначала фоновые сервисы (TG-прокси с draining), затем хост.
+    /// Вызывается из <see cref="Core.Helpers.EmergencyShutdownRunner"/> на foreground-потоке.
+    /// </summary>
+    private async Task RunEmergencyShutdownAsync(IHost host)
+    {
+        var hook = ShutdownPreparationHook;
+        if (hook is not null)
+        {
+            try
+            {
+                await hook().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            }
+            catch (Exception hookError) when (hookError is not OutOfMemoryException)
+            {
+                Log.Warning(hookError, "Остановка фоновых сервисов при выходе завершилась ошибкой.");
+            }
+        }
+
+        try
+        {
+            await host.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        finally
+        {
+            try { host.Dispose(); } catch { }
+        }
+    }
+
+    /// <summary>
     /// Хук остановки фоновых сервисов приложения (TG WS Proxy с draining), который ставит
     /// <c>MainViewModel</c>. Нужен аварийному пути завершения, где ViewModel недоступна (ревью 5).
     /// </summary>
@@ -580,59 +609,30 @@ public partial class App : Application
             var host = _host;
             if (host is not null && !_hostStopped)
             {
-                // ═══ Ревью 3: путь завершения без предварительной остановки (завершение сеанса,
-                // аварийный выход). Хост останавливается в фоне без блокировки UI-потока (AGENTS 02-ASYNC),
-                // а мьютекс единственного экземпляра освобождается ТОЛЬКО после полной остановки хоста,
-                // иначе новая копия приложения могла бы занять место ещё работающей. ═══
-                Log.Warning("Application exit without prior host stop — stopping host in background.");
-                _host = null;
-                _hostStopped = true;
-                // ═══ Ревью 8: OnExit не блокирует UI-поток (AGENTS 02-ASYNC) и не ждёт завершения
-                // фоновой остановки. Порядок гарантируется иначе: единственный экземпляр в этом пути
-                // НЕ освобождается нами — блокировку снимает операционная система при завершении
-                // процесса, поэтому новая копия не может начать работу раньше, чем закончится
-                // остановка старой. В штатных путях (закрытие окна, трей, меню, обновление)
-                // последовательность «TG-прокси → хост → освобождение» ожидается явно. ═══
-                Log.Warning("Аварийное завершение: остановка сервисов выполняется в фоне без блокировки UI.");
+                // ═══ Ревью 9: аварийный путь завершения. Раньше здесь был «fire-and-forget» Task.Run:
+                // процесс мог завершиться раньше, чем остановятся TG-прокси и хост, а единственный
+                // экземпляр освобождался до их остановки. Теперь остановка выполняется в foreground-потоке
+                // (EmergencyShutdownRunner): UI-поток не блокируется (AGENTS 02-ASYNC), но процесс не
+                // завершится, пока сервисы не остановлены и единственный экземпляр не освобождён —
+                // причём освобождение идёт последним шагом той же последовательности. ═══
+                _hostStopped = true;   // намерение зафиксировано; _host остаётся до конца остановки
+                Log.Warning("Аварийное завершение: остановка сервисов выполняется в отдельном потоке, процесс ждёт её завершения.");
 
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        var coordinator = CreateShutdownCoordinator(
-                            (_, timeout) => host.StopAsync(timeout),
-                            ex => Log.Error(ex, "Фоновая остановка хоста завершилась ошибкой."),
-                            releaseSingleInstanceExplicitly: false);
+                var runner = new Core.Helpers.EmergencyShutdownRunner(
+                    () => RunEmergencyShutdownAsync(host),
+                    ReleaseSingleInstance,
+                    ex => Log.Error(ex, "Аварийное завершение приложения завершилось ошибкой."));
 
-                        // ═══ Ревью 5: в аварийном пути тоже останавливаем TG-прокси с draining. ═══
-                        var hook = ShutdownPreparationHook;
-                        if (hook is not null)
-                        {
-                            try
-                            {
-                                await hook().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-                            }
-                            catch (Exception hookError) when (hookError is not OutOfMemoryException)
-                            {
-                                Log.Warning(hookError, "Остановка фоновых сервисов при выходе завершилась ошибкой.");
-                            }
-                        }
-
-                        await coordinator.RunAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error(ex, "Аварийное завершение приложения завершилось ошибкой.");
-                    }
-                    finally
-                    {
-                        try { host.Dispose(); } catch { }
-                    }
-                });
+                _ = runner.Start();
             }
-            else if (host is null)
+            else if (_hostStopped)
             {
-                // Хост уже остановлен (асинхронный путь завершения) — мьютекс к этому моменту свободен.
+                // Штатный путь: хост уже остановлен, и единственный экземпляр освобождён внутри
+                // последовательности завершения (StopHostAsync).
+            }
+            else
+            {
+                // Хост не создавался вовсе (например, второй экземпляр) — освобождаем экземпляр.
                 ReleaseSingleInstance();
             }
         }

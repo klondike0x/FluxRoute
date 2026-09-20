@@ -83,13 +83,6 @@ public static class UpdateElevationPolicy
         };
 
     /// <summary>
-    /// Осталась ли защита, которую BAT не снимёт без прав: процесс движка ИЛИ служба драйвера
-    /// WinDivert. Именно эта связка решает, нужен ли `runas` (Codex P1, ревью #76).
-    /// </summary>
-    public static bool IsProtectionRunning(string engineDirectory) =>
-        IsProtectionRunning(() => IsEngineProcessRunning(engineDirectory), IsDriverServiceRunning);
-
-    /// <summary>
     /// Та же проверка с инжектируемыми зондами — чтобы тест фиксировал именно состав защиты:
     /// проверки только по именам процессов недостаточно, у kernel-службы WinDivert нет процесса.
     /// </summary>
@@ -169,42 +162,10 @@ public static class UpdateElevationPolicy
         }
     }
 
-    /// <summary>
-    /// Синхронная проверка службы драйвера (для вызовов вне async-контекста: тесты, предварительные
-    /// проверки). В обновлении используется <see cref="IsDriverServiceRunningAsync"/>.
-    /// </summary>
-    public static bool IsDriverServiceRunning()
-    {
-        try
-        {
-            using var query = new Process
-            {
-                StartInfo = new ProcessStartInfo("sc.exe", $"query \"{DriverServiceName}\"")
-                {
-                    CreateNoWindow         = true,
-                    UseShellExecute        = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError  = true
-                }
-            };
-            query.Start();
-            // ═══ Ревью 5: сначала ограниченное ожидание, и только затем чтение уже закрытого потока.
-            // Для обновления используется асинхронная IsDriverServiceRunningAsync (ревью 8). ═══
-            var exited = query.WaitForExit(5000);
-            var output = exited ? query.StandardOutput.ReadToEnd() : string.Empty;
-            if (!exited)
-            {
-                try { query.Kill(entireProcessTree: true); } catch { }
-                return true;
-            }
+    // ═══ Ревью 9: синхронный вариант проверки службы удалён — единственная проверка драйвера и
+    // защиты теперь асинхронная (IsDriverServiceRunningAsync / IsProtectionRunningAsync), что
+    // соответствует чеклисту AGENTS о синхронных ожиданиях. ═══
 
-            return IsServiceRunning(output, query.ExitCode);
-        }
-        catch
-        {
-            return true;
-        }
-    }
 
     /// <summary>
     /// Классификация вывода `sc query`: true — службу придётся останавливать с правами.

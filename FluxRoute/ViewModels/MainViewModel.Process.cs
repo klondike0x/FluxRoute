@@ -445,30 +445,16 @@ public partial class MainViewModel
             return;
         }
 
-        // ═══ v1.7.2 (ревью 3): новое поколение и снятие признака «остановлено пользователем».
-        // Бюджет предохранителя сбрасывает ТОЛЬКО пользовательский запуск: если сбрасывать его
-        // на каждом автоматическом старте, ограничитель перестаёт работать и цикл перезапусков
-        // (issue #99) может продолжаться бесконечно. Барьерные проверки автоматических путей
-        // выполняются до вызова этого метода и расходуют бюджет.
-        _protectionLifecycle.BeginStart();
-        if (userInitiated)
-        {
-            _protectionLifecycle.ResetRestartLimiter();
-            _winwsImmediateExitAttempts = 0;
-        }
-
-        if (IsZapret2Selected)
-        {
-            _ = StartZapret2Async();
-            return;
-        }
-
         if (IsRunning)
         {
             AddZapretLog("Процесс уже запущен.");
             return;
         }
 
+        // ═══ Ревью 9 (среднее): проверки выполняются ДО смены поколения и сброса бюджета. Иначе
+        // неудачный ручной запуск (нет выбранной стратегии или BAT) снимал бы признак «остановлено
+        // пользователем» и возвращал полный бюджет автоматических перезапусков — цикл (issue #99)
+        // мог бы возобновиться без реального запуска защиты. ═══
         if (SelectedProfile is null)
         {
             Logs.Add("Стратегия не выбрана.");
@@ -480,6 +466,24 @@ public partial class MainViewModel
         {
             Logs.Add($"BAT не найден: {SelectedProfile.FullPath}");
             AddToRecentLogs("❌ BAT не найден");
+            return;
+        }
+
+        // ═══ v1.7.2 (ревью 3): новое поколение и снятие признака «остановлено пользователем».
+        // Бюджет предохранителя сбрасывает ТОЛЬКО пользовательский запуск: если сбрасывать его
+        // на каждом автоматическом старте, ограничитель перестаёт работать и цикл перезапусков
+        // (issue #99) может продолжаться бесконечно. Барьерные проверки автоматических путей
+        // выполняются до вызова этого метода и расходуют бюджет. ═══
+        _protectionLifecycle.BeginStart();
+        if (userInitiated)
+        {
+            _protectionLifecycle.ResetRestartLimiter();
+            _winwsImmediateExitAttempts = 0;
+        }
+
+        if (IsZapret2Selected)
+        {
+            _ = StartZapret2Async();
             return;
         }
 
@@ -854,8 +858,15 @@ public partial class MainViewModel
     /// состояние драйвера WinDivert, при необходимости повторный запуск, понятное сообщение в журнале
     /// (issue #100, ревью 8).
     /// </summary>
-    internal async Task HandleWinwsNotStartedAsync()
+    /// <param name="ct">
+    /// Токен трекера: при Stop пользователя или новом запуске сценария разбор причины не выполняется
+    /// (ревью 9) — иначе отменённый трекер мог бы сбросить общий драйвер WinDivert под новой защитой.
+    /// </param>
+    internal async Task HandleWinwsNotStartedAsync(CancellationToken ct = default)
     {
+        if (ct.IsCancellationRequested)
+            return;
+
         try
         {
             var snapshot = await _winDivertInspector.QueryAsync().ConfigureAwait(false);
@@ -960,6 +971,21 @@ public partial class MainViewModel
     private bool DriverFilesPresent() =>
         File.Exists(WinDivertSys64Path) || File.Exists(WinDivertSysPath);
 
+    /// <summary>Число попыток поиска winws.exe после старта BAT (по умолчанию 100 = ~10 секунд).</summary>
+    internal int WinwsSearchAttempts { get; set; } = 100;
+
+    /// <summary>Пауза между попытками поиска winws.exe, мс.</summary>
+    internal int WinwsSearchIntervalMs { get; set; } = 100;
+
+    /// <summary>
+    /// Прогон РЕАЛЬНОГО пути поиска winws.exe (ревью 9): тест запускает процесс BAT и убеждается, что
+    /// ветка «winws.exe не найден» действительно выполняет диагностику, а при отмене — не выполняет.
+    /// </summary>
+    internal Task TrackWinwsForTestsAsync(Process cmdProcess) => TrackWinwsAsync(cmdProcess);
+
+    /// <summary>Отменяет текущий трекер (эквивалент Stop пользователя) — для тестов отмены.</summary>
+    internal void CancelWinwsTrackingForTests() => _hideWindowsCts?.Cancel();
+
     private async Task TrackWinwsAsync(Process cmdProcess)
     {
         _hideWindowsCts?.Cancel();
@@ -969,9 +995,17 @@ public partial class MainViewModel
 
         try
         {
-            for (var i = 0; i < 100 && !ct.IsCancellationRequested; i++)
+            for (var i = 0; i < WinwsSearchAttempts && !ct.IsCancellationRequested; i++)
             {
-                await Task.Delay(100, ct).ConfigureAwait(false);
+                try
+                {
+                    await Task.Delay(WinwsSearchIntervalMs, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Отмена (Stop пользователя или новый сценарий) — выходим из поиска без исключения.
+                    break;
+                }
 
                 var rootPid = SafeHasExited(cmdProcess) ? 0 : (uint)cmdProcess.Id;
                 var pids = rootPid > 0 ? GetProcessTreePids(rootPid) : new HashSet<uint>();
@@ -993,12 +1027,18 @@ public partial class MainViewModel
                     break;
             }
 
+            // ═══ Ревью 9: если пользователь нажал Stop (или запустился новый сценарий) во время
+            // поиска, трекер отменён и НЕ разбирает причину: иначе старый трекер мог бы сбросить
+            // общий драйвер WinDivert уже под работающим новым экземпляром защиты. ═══
+            if (ct.IsCancellationRequested)
+                return;
+
             if (winws is null)
             {
                 // ═══ Ревью 8: движок успел запуститься и завершиться до опроса (или не стартовал
                 // вовсе). Раньше здесь был только текст «winws.exe не найден» без разбора причины —
                 // теперь это тот же путь диагностики, что и при прямом запуске (issue #100). ═══
-                await HandleWinwsNotStartedAsync().ConfigureAwait(false);
+                await HandleWinwsNotStartedAsync(ct).ConfigureAwait(false);
                 return;
             }
 
