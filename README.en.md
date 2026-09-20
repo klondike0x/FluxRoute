@@ -31,6 +31,8 @@
 
 </div>
 
+> Current version: **1.7.2** (stability release: fixes #90, #99, #100, #101, #102, #103, #104, #105).
+
 ---
 
 > [!IMPORTANT]
