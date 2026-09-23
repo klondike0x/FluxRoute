@@ -536,6 +536,13 @@ public partial class MainViewModel
         bool useLimiter = true,
         Func<bool>? precondition = null)
     {
+        if (UiThreadOverride is not null)
+        {
+            // Хедлесс-тесты явно подменяют UI-переход; не маршалируем их в Application,
+            // созданный параллельным тестом на другом потоке.
+            return Task.FromResult(TryStartAutomatically(generation, kind, operation, useLimiter, precondition));
+        }
+
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is null)
         {
@@ -651,8 +658,9 @@ public partial class MainViewModel
             return;
         }
 
-        var restartGeneration = _protectionLifecycle.Generation;
-        StopProtection(userInitiated: false);
+        // StopProtection вызывает BeginStop и возвращает новое поколение. Старое поколение
+        // инвалидировало бы отложенный запуск сразу после смены профиля (Codex P1, ревью 17).
+        var restartGeneration = StopProtection(userInitiated: false);
 
         // ═══ Ревью 13: перед новым запуском дожидаемся завершения остановленного движка, иначе
         // старый процесс мог ещё держать WinDivert, когда поднимается новый. ═══

@@ -51,6 +51,46 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task ChangingProfile_RestartsProtectionWithGenerationReturnedByStop()
+    {
+        var vm = CreateViewModel();
+        try
+        {
+            var engineDir = Path.Combine(_root, "engine");
+            CreateLivingEngineProfile(vm, engineDir);
+            vm.ShowProfileSwitchWarning = false;
+
+            Assert.True(await vm.StartProtectionAutomaticallyForTests());
+            Assert.True(vm.IsRunning);
+
+            var alternateProfilePath = Path.Combine(engineDir, "alternate-profile.bat");
+            File.WriteAllText(
+                alternateProfilePath,
+                "@echo off\r\nstart \"\" /b \"%~dp0bin\\winws.exe\" -n 120 127.0.0.1\r\nexit /b 0\r\n");
+            vm.LoadProfiles();
+            var alternateProfile = vm.Profiles.FirstOrDefault(profile =>
+                string.Equals(profile.FileName, "alternate-profile.bat", StringComparison.OrdinalIgnoreCase));
+            Assert.NotNull(alternateProfile);
+
+            vm.SelectedProfile = alternateProfile;
+
+            var timeout = Stopwatch.StartNew();
+            while ((!vm.IsRunning || vm.RunningScriptName != alternateProfile.FileName)
+                && timeout.Elapsed < TimeSpan.FromSeconds(15))
+            {
+                await Task.Delay(25);
+            }
+
+            Assert.True(vm.IsRunning, "защита должна автоматически запуститься после смены профиля");
+            Assert.Equal(alternateProfile.FileName, vm.RunningScriptName);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    [Fact]
     public async Task AutomaticStart_WithoutProfile_ReportsFailure()
     {
         var vm = CreateViewModel();

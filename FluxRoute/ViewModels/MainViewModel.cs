@@ -110,20 +110,40 @@ public partial class MainViewModel : ObservableObject
         // выполняется целиком, иначе сервисы остались бы неостановленными. ═══
         var uiOperation = dispatcher.InvokeAsync(ShutdownApplicationAsync);
 
+        await AwaitShutdownOperationOrFallbackAsync(
+            uiOperation,
+            UiThreadTimeout,
+            () =>
+            {
+                Debug.WriteLine("Завершение приложения: UI-поток не ответил, продолжаем вне UI-потока.");
+                return ShutdownApplicationAsync();
+            }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// При таймауте запускает запасное завершение только если callback диспетчера отменён до старта.
+    /// Если callback уже вернул внутреннюю задачу, ждёт её вместо запуска второй последовательности.
+    /// </summary>
+    internal static async Task AwaitShutdownOperationOrFallbackAsync(
+        DispatcherOperation<Task> uiOperation,
+        TimeSpan timeout,
+        Func<Task> fallback)
+    {
+        Task shutdownTask = uiOperation.Task.Unwrap();
         try
         {
-            await uiOperation.Task.Unwrap()
-                .WaitAsync(UiThreadTimeout)
-                .ConfigureAwait(false);
+            await shutdownTask.WaitAsync(timeout).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
-            // ═══ Ревью 11: снимаем операцию с очереди диспетчера — иначе она выполнилась бы позже,
-            // когда UI-поток освободится, и последовательность завершения пошла бы второй раз. ═══
-            try { uiOperation.Abort(); } catch (InvalidOperationException) { }
-
-            Debug.WriteLine("Завершение приложения: UI-поток не ответил, продолжаем вне UI-потока.");
-            await ShutdownApplicationAsync().ConfigureAwait(false);
+            // Abort возвращает true, только если callback ещё не выполнялся и снят с очереди.
+            // Если он уже стартовал, выполняется ровно его внутренняя задача завершения.
+            bool wasAborted = uiOperation.Abort()
+                || uiOperation.Status == DispatcherOperationStatus.Aborted;
+            if (wasAborted)
+                await fallback().ConfigureAwait(false);
+            else
+                await shutdownTask.ConfigureAwait(false);
         }
     }
 
