@@ -70,6 +70,27 @@ public sealed class BatLaunchDiagnosticsTests : IDisposable
     }
 
     [Fact]
+    public async Task CaptureFriendlyBat_PreservesPercentSignsInExpandedProfilePath()
+    {
+        var profileDirectory = Path.Combine(_root, "Profile%TEMP%", "FluxRoute");
+        Directory.CreateDirectory(profileDirectory);
+        var profilePath = Path.Combine(profileDirectory, "profile.bat");
+        File.WriteAllLines(profilePath,
+        [
+            "@echo off",
+            "echo %~dp0",
+            "start \"title\" /min cmd /c exit"
+        ], new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+        var created = BatLaunchDiagnostics.TryCreateCaptureFriendlyBat(
+            profilePath, out var rewrite, Path.Combine(_root, "capture"));
+
+        Assert.True(created);
+        var output = await RunBatAndCaptureAsync(rewrite.BatPath);
+        Assert.Contains("Profile%TEMP%\\FluxRoute", output.StdOut, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void TryCreateCaptureFriendlyBat_ReportsReason_WhenProfileHasNoStartCommand()
     {
         var profilePath = WriteProfile("@echo off", "\"%~dp0bin\\winws.exe\" --wf-tcp=443");

@@ -209,9 +209,11 @@ public static class BatLaunchDiagnostics
             : profileDirectory.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
         return line
-            .Replace("%~dp0", directoryWithSlash, StringComparison.OrdinalIgnoreCase)
-            .Replace("%~nx0", profileFileName, StringComparison.OrdinalIgnoreCase)
-            .Replace("%~f0", profileBatPath, StringComparison.OrdinalIgnoreCase)
-            .Replace("%~n0", profileName, StringComparison.OrdinalIgnoreCase);
+            .Replace("%~dp0", EscapeBatchPercent(directoryWithSlash), StringComparison.OrdinalIgnoreCase)
+            .Replace("%~nx0", EscapeBatchPercent(profileFileName), StringComparison.OrdinalIgnoreCase)
+            .Replace("%~f0", EscapeBatchPercent(profileBatPath), StringComparison.OrdinalIgnoreCase)
+            .Replace("%~n0", EscapeBatchPercent(profileName), StringComparison.OrdinalIgnoreCase);
     }
+
+    private static string EscapeBatchPercent(string value) => value.Replace("%", "%%", StringComparison.Ordinal);
 }

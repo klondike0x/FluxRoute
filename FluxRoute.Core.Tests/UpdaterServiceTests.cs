@@ -41,6 +41,28 @@ public sealed class UpdaterServiceTests : IDisposable
         Assert.Equal(expected, UpdaterService.IsSharingOrLockViolation(exception));
     }
 
+    [Fact]
+    public void TryRollback_RemovesNewFilesAndRestoresPreviousFiles()
+    {
+        var engine = Path.Combine(_tempDir, "engine");
+        var backup = Path.Combine(engine, ".rollback");
+        Directory.CreateDirectory(backup);
+        Directory.CreateDirectory(engine);
+        File.WriteAllText(Path.Combine(backup, "existing.dll"), "old version");
+        File.WriteAllText(Path.Combine(engine, "existing.dll"), "new version");
+        File.WriteAllText(Path.Combine(engine, "new-release.dll"), "introduced by update");
+        Directory.CreateDirectory(Path.Combine(engine, ".staging"));
+        File.WriteAllText(Path.Combine(engine, ".staging", "candidate.dll"), "staging data");
+
+        var progress = new List<string>();
+        var rolledBack = UpdaterService.TryRollback(backup, engine, progress.Add);
+
+        Assert.True(rolledBack);
+        Assert.Equal("old version", File.ReadAllText(Path.Combine(engine, "existing.dll")));
+        Assert.False(File.Exists(Path.Combine(engine, "new-release.dll")));
+        Assert.True(File.Exists(Path.Combine(engine, ".staging", "candidate.dll")));
+    }
+
     // ── GetLocalVersion ──
 
     [Fact]

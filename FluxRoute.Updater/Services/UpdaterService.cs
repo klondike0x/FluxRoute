@@ -630,7 +630,7 @@ public sealed partial class UpdaterService : IUpdaterService
     /// <summary>
     /// Пытается откатить engine/ из backup. Возвращает true при полном успехе.
     /// </summary>
-    private static bool TryRollback(string backupDir, string engineDir, Action<string> onProgress)
+    internal static bool TryRollback(string backupDir, string engineDir, Action<string> onProgress)
     {
         if (!Directory.Exists(backupDir))
         {
@@ -640,6 +640,28 @@ public sealed partial class UpdaterService : IUpdaterService
 
         onProgress("↩️ Откат: восстанавливаем файлы из .rollback...");
         var failed = new List<string>();
+
+        // Сначала удаляем файлы, появившиеся только в staging: копирование backup поверх них
+        // оставило бы новый исполняемый файл в уже откатившемся движке (например, если запись TOFU
+        // pin завершилась ошибкой после успешного применения релиза).
+        foreach (var file in Directory.EnumerateFiles(engineDir, "*", SearchOption.AllDirectories)
+                     .Where(path => !IsUpdaterWorkingFile(engineDir, path)))
+        {
+            var relativePath = Path.GetRelativePath(engineDir, file);
+            var backupFile = Path.Combine(backupDir, relativePath);
+            if (File.Exists(backupFile))
+                continue;
+
+            try
+            {
+                File.Delete(file);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                onProgress($"⚠️ Откат: не удалось удалить новый файл {relativePath}: {ex.Message}");
+                failed.Add(relativePath);
+            }
+        }
 
         foreach (var file in Directory.EnumerateFiles(backupDir, "*", SearchOption.AllDirectories))
         {

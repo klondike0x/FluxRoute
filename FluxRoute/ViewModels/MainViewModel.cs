@@ -145,6 +145,13 @@ public partial class MainViewModel : ObservableObject
             else
                 await shutdownTask.ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (uiOperation.Status == DispatcherOperationStatus.Aborted)
+        {
+            // При закрытии WPF очередь диспетчера может отменить callback без ожидания timeout.
+            // В этом случае внутренняя последовательность вообще не стартовала — запускаем её
+            // на foreground emergency runner вместо того, чтобы потерять cleanup.
+            await fallback().ConfigureAwait(false);
+        }
     }
 
     /// <summary>
