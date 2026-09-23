@@ -51,6 +51,29 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
     }
 
     [Fact]
+    public void BuildEnginePinRobocopyCommand_RefreshesOnlyTheBundledPin()
+    {
+        var command = AppUpdateCopyPolicy.BuildEnginePinRobocopyCommand(
+            @"C:\Source%Build", @"C:\Target&Install");
+
+        Assert.Contains("\"C:\\Source%%Build\\engine\"", command, StringComparison.Ordinal);
+        Assert.Contains("\"C:\\Target&Install\\engine\"", command, StringComparison.Ordinal);
+        Assert.Contains("\"flowseal-pin.txt\"", command, StringComparison.Ordinal);
+        Assert.DoesNotContain("WinDivert64.sys", command, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("/IS", command, StringComparison.Ordinal);
+        Assert.Contains("/IT", command, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildEnginePinExistsCommand_EscapesPercentForBatch()
+    {
+        var command = AppUpdateCopyPolicy.BuildEnginePinExistsCommand(@"C:\Source%Build");
+
+        Assert.Contains("C:\\Source%%Build\\engine\\flowseal-pin.txt", command, StringComparison.Ordinal);
+        Assert.Contains("goto update_abort_engine_pin", command, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void BuildRobocopyCommand_QuotesAllPathsAndEscapesPercent()
     {
         var command = AppUpdateCopyPolicy.BuildRobocopyCommand(
@@ -322,6 +345,14 @@ public sealed class InstallerPackageContractTests
         {
             var source = GetParameter(entry, "Source");
             var flags = GetParameter(entry, "Flags");
+
+            if (source.Equals(@"..\publish\engine\flowseal-pin.txt", StringComparison.OrdinalIgnoreCase))
+            {
+                Assert.Contains(@"DestDir: ""{app}\engine""", entry, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("ignoreversion", flags, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("onlyifdoesntexist", flags, StringComparison.OrdinalIgnoreCase);
+                continue;
+            }
 
             var touchesPreservedDirectory = AppUpdateCopyPolicy.PreservedDirectories
                 .Any(directory => source.Contains($"\\{directory}\\", StringComparison.OrdinalIgnoreCase));

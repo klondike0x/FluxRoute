@@ -157,6 +157,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $upgradeDir 'engine\bin'), (Join-Path $upgradeDir 'mods\user-mod') -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $upgradeDir 'engine\bin\WinDivert64.sys') -Value 'USER-DRIVER' -NoNewline
     Set-Content -LiteralPath (Join-Path $upgradeDir 'engine\user-note.txt') -Value 'USER' -NoNewline
+    Set-Content -LiteralPath (Join-Path $upgradeDir 'engine\flowseal-pin.txt') -Value 'OLD-ENGINE-PIN' -NoNewline
     Set-Content -LiteralPath (Join-Path $upgradeDir 'mods\user-mod\start.bat') -Value 'rem USER' -NoNewline
     Set-Content -LiteralPath (Join-Path $upgradeDir 'fluxroute-settings.json') -Value '{"userSettings":true}' -NoNewline
     Set-Content -LiteralPath (Join-Path $upgradeDir 'FluxRoute.exe') -Value 'OLD-APP' -NoNewline
@@ -169,7 +170,12 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $upgradeDir 'engine\user-note.txt'))) { Fail 'Обновление потеряло пользовательские файлы движка.' }
     if (-not (Test-Path -LiteralPath (Join-Path $upgradeDir 'mods\user-mod\start.bat'))) { Fail 'Обновление потеряло пользовательский мод.' }
     if (-not (Test-Path -LiteralPath (Join-Path $upgradeDir 'fluxroute-settings.json'))) { Fail 'Обновление потеряло настройки пользователя.' }
-    if (Test-Path -LiteralPath (Join-Path $upgradeDir 'engine\flowseal-pin.txt')) { Fail 'Обновление подмешало файлы движка из пакета в существующий engine/.' }
+    $bundledEnginePin = Join-Path $publishDir 'engine\flowseal-pin.txt'
+    if (Test-Path -LiteralPath $bundledEnginePin) {
+        $expectedPin = (Get-Content -LiteralPath $bundledEnginePin -Raw).Trim()
+        $actualPin = (Get-Content -LiteralPath (Join-Path $upgradeDir 'engine\flowseal-pin.txt') -Raw).Trim()
+        if ($actualPin -ne $expectedPin) { Fail 'Обновление не установило bundled engine pin или перезаписало его некорректно.' }
+    }
     if (Test-Path -LiteralPath (Join-Path $upgradeDir 'mods\test-mod')) { Fail 'Обновление подмешало моды из пакета в существующий mods/.' }
 
     $appExe = Get-Item -LiteralPath (Join-Path $upgradeDir 'FluxRoute.exe')

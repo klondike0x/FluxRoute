@@ -47,9 +47,10 @@ Name: "desktopicon"; Description: "Создать ярлык на рабочем
 [Files]
 ; ═══ v1.7.2 (issue #100): installer обновляет ровно тот же набор файлов, что и portable-заменщик.
 ; Папки engine/ (движок Flowseal, он же bin\WinDivert64.sys) и mods/ принадлежат пользователю:
-; их нельзя перезаписывать при обновлении приложения — подмена драйвера у ещё загруженного
+; их файлы нельзя перезаписывать при обновлении приложения — подмена драйвера у ещё загруженного
 ; WinDivert ломала запуск winws.exe до перезагрузки Windows, а установленные моды терялись.
-; Движок обновляется блоком «Flowseal Zapret», моды ставит пользователь. Тот же список каталогов
+; Bundled engine\flowseal-pin.txt обновляется отдельно как метаданные доверия релиза. Моды ставит
+; пользователь. Тот же список каталогов
 ; используется в AppUpdateCopyPolicy.PreservedDirectories; расхождение ловит тест
 ; InstallerPackageContractTests.
 ;
@@ -73,11 +74,13 @@ Source: "..\publish\tr\*"; DestDir: "{app}\tr"; Flags: ignoreversion recursesubd
 Source: "..\publish\zh-CN\*"; DestDir: "{app}\zh-CN"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "..\publish\zh-Hans\*"; DestDir: "{app}\zh-Hans"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "..\publish\zh-Hant\*"; DestDir: "{app}\zh-Hant"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-; 3. Движок и моды — только для НОВОЙ установки. На обновлении каталоги уже существуют,
-;    и Check пропускает целиком весь вложенный набор: пользовательские файлы не перезаписываются
-;    и не смешиваются с версией из пакета (как /XD engine mods в portable-заменщике).
+; 3. Файлы движка и моды — только для НОВОЙ установки. На обновлении каталоги уже существуют,
+;    и Check пропускает вложенный набор; только bundled pin выше копируется отдельно.
 Source: "..\publish\engine\*"; DestDir: "{app}\engine"; Check: EngineDirectoryMissing; Flags: ignoreversion recursesubdirs createallsubdirs onlyifdoesntexist skipifsourcedoesntexist
 Source: "..\publish\mods\*"; DestDir: "{app}\mods"; Check: ModsDirectoryMissing; Flags: ignoreversion recursesubdirs createallsubdirs onlyifdoesntexist skipifsourcedoesntexist
+; Pin — метаданные доверия Fluxseal, а не пользовательский файл движка: обновляется отдельно,
+; остальные файлы существующего engine/ остаются нетронутыми.
+Source: "..\publish\engine\flowseal-pin.txt"; DestDir: "{app}\engine"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Registry]
 Root: HKLM; Subkey: "Software\FluxRoute"; ValueType: string; ValueName: "InstallLocation"; ValueData: "{app}"; Flags: uninsdeletekey

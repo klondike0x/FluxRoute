@@ -35,6 +35,42 @@ public sealed class TgProxyDnsResolverTests
     }
 
     [Fact]
+    public async Task ResolveIpv4Async_SystemWinnerDoesNotPutHealthyDohIntoCooldown()
+    {
+        var dohCalls = 0;
+        var firstDohCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondDohStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resolver = new TgWsProxyDnsResolver(
+            dohHandler: new StubHandler(async (_, token) =>
+            {
+                var call = Interlocked.Increment(ref dohCalls);
+                if (call == 2)
+                    secondDohStarted.TrySetResult();
+
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    if (call == 1)
+                        firstDohCancelled.TrySetResult();
+                    throw;
+                }
+
+                return JsonResponse("203.0.113.98");
+            }),
+            systemResolver: (_, _) => Task.FromResult(new[] { IPAddress.Parse("198.51.100.98") }));
+
+        Assert.Equal("198.51.100.98", await resolver.ResolveIpv4Async("first.example", CancellationToken.None));
+        await firstDohCancelled.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        Assert.Equal("198.51.100.98", await resolver.ResolveIpv4Async("second.example", CancellationToken.None));
+        await secondDohStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(2, dohCalls);
+    }
+
+    [Fact]
     public async Task ResolveIpv4Async_FallsBackToDoh_WhenSystemResolverFails()
     {
         using var resolver = new TgWsProxyDnsResolver(
@@ -175,16 +211,21 @@ public sealed class TgProxyDnsResolverTests
 
     private sealed class StubHandler : HttpMessageHandler
     {
-        private readonly Func<HttpRequestMessage, Task<HttpResponseMessage>> _handler;
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _handler;
 
         public StubHandler(Func<Task<HttpResponseMessage>> handler)
-            : this(_ => handler())
+            : this((_, _) => handler())
         {
         }
 
-        public StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) => _handler = handler;
+        public StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler)
+            : this((request, _) => handler(request))
+        {
+        }
+
+        public StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) => _handler = handler;
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
-            _handler(request);
+            _handler(request, ct);
     }
 }

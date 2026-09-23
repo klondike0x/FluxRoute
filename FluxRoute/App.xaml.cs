@@ -589,17 +589,23 @@ public partial class App : Application
     /// <summary>
     /// Показывает сообщение о сбое восстановления DoH в журнале главного окна (если оно уже создано).
     /// </summary>
-    private void ReportDohRecoveryNotice()    {
-        if (_dohRecoveryNotice is not { } notice || MainWindow?.DataContext is not MainViewModel viewModel)
-            return;
-
-        _dohRecoveryNotice = null;
+    private void ReportDohRecoveryNotice()
+    {
         var dispatcher = Dispatcher;
         if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
             return;
 
+        // RecoverPendingDohOperationAsync продолжает работу без захвата UI-контекста. Даже чтение
+        // MainWindow.DataContext должно выполняться внутри dispatcher callback.
         dispatcher.BeginInvoke(new Action(() =>
-            viewModel.ReportStartupNotice(notice, "⚠️ Незавершённая операция DoH не восстановлена")));
+        {
+            if (_dohRecoveryNotice is not { } notice
+                || MainWindow?.DataContext is not MainViewModel viewModel)
+                return;
+
+            _dohRecoveryNotice = null;
+            viewModel.ReportStartupNotice(notice, "⚠️ Незавершённая операция DoH не восстановлена");
+        }));
     }
 
     /// <summary>

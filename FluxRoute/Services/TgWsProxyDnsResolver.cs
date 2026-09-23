@@ -74,7 +74,7 @@ internal sealed class TgWsProxyDnsResolver : IDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var pending = new List<Task<string?>> { ResolveViaSystemAsync(host, linked.Token) };
         if (Environment.TickCount64 >= Volatile.Read(ref _dohDownUntil))
-            pending.Add(ResolveViaDohAsync(host, linked.Token));
+            pending.Add(ResolveViaDohAsync(host, linked.Token, cancellationToken));
 
         try
         {
@@ -128,7 +128,10 @@ internal sealed class TgWsProxyDnsResolver : IDisposable
         }
     }
 
-    private async Task<string?> ResolveViaDohAsync(string host, CancellationToken cancellationToken)
+    private async Task<string?> ResolveViaDohAsync(
+        string host,
+        CancellationToken cancellationToken,
+        CancellationToken requestCancellationToken)
     {
         bool anyResponse = false;
         try
@@ -156,7 +159,9 @@ internal sealed class TgWsProxyDnsResolver : IDisposable
         {
             // Если ни один DoH-сервер не ответил, ставим паузу: иначе каждый новый хост
             // снова тратил бы секунды на заблокированные эндпоинты.
-            if (!anyResponse)
+            if (!anyResponse
+                && !cancellationToken.IsCancellationRequested
+                && !requestCancellationToken.IsCancellationRequested)
                 Volatile.Write(ref _dohDownUntil, Environment.TickCount64 + 30_000);
         }
 

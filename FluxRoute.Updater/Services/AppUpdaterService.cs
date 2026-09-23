@@ -720,6 +720,10 @@ public class AppUpdaterService : IAppUpdaterService
             var newExeName = Path.GetFileName(exePath);
             var newExePath = Path.Combine(exeDir, newExeName);
             var extractedSourceDir = Path.GetDirectoryName(extractedExe)!;
+            var enginePinExistsCommand = FluxRoute.Core.Services.AppUpdateCopyPolicy
+                .BuildEnginePinExistsCommand(extractedSourceDir);
+            var enginePinRobocopyCommand = FluxRoute.Core.Services.AppUpdateCopyPolicy
+                .BuildEnginePinRobocopyCommand(extractedSourceDir, exeDir);
 
             // ═══ v1.7.2 (issue #100): аргументы копирования берём из общего правила обновления,
             // чтобы portable и installer исключали один и тот же набор (engine/ и mods/).
@@ -760,6 +764,11 @@ public class AppUpdaterService : IAppUpdaterService
                 start "" cmd /c "echo [FluxRoute Updater] Обновление не установлено: свои процессы движка не остановились. Запущена прежняя версия. & timeout /t 25 /nobreak > nul"
                 exit /b 1
                 :engines_stopped_after_update
+                {enginePinExistsCommand}
+                echo [FluxRoute Updater] Обновляем bundled pin доверия движка, сохраняя остальные файлы engine/...
+                robocopy {enginePinRobocopyCommand}
+                set "engine_pin_copy_code=%ERRORLEVEL%"
+                if %engine_pin_copy_code% GEQ 8 goto update_abort_engine_pin
                 echo [FluxRoute Updater] Обновляем время изменения файлов пакета (чтобы robocopy не пропустил их)...
                 {touchSourceCommand}
                 echo [FluxRoute Updater] Устанавливаем v{update.Version}...
@@ -787,6 +796,15 @@ public class AppUpdaterService : IAppUpdaterService
                 echo [FluxRoute Updater] Запускаем FluxRoute v{update.Version}...
                 start "" "{newExePath}"
                 del "%~f0"
+                exit /b 0
+
+                :update_abort_engine_pin
+                echo [FluxRoute Updater] Не удалось обновить bundled pin доверия движка. Приложение не обновлено.
+                del /F /Q "{tempZip}" > nul 2>&1
+                rd /S /Q "{tempDir}" > nul 2>&1
+                start "" "{newExePath}"
+                start "" cmd /c "echo [FluxRoute Updater] Пакет не содержит доступный engine\flowseal-pin.txt или не удалось скопировать его. & timeout /t 25 /nobreak > nul"
+                exit /b 1
                 """;
 
             await File.WriteAllTextAsync(batPath, bat, System.Text.Encoding.UTF8, ct);
