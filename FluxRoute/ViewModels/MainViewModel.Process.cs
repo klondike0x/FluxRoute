@@ -686,7 +686,8 @@ public partial class MainViewModel
             restartGeneration,
             ProtectionRestartKind.Interactive,
             "перезапуск после смены профиля",
-            useLimiter: true).ConfigureAwait(true);
+            // Лимитер уже списал один токен при планировании этого профильного перезапуска.
+            useLimiter: false).ConfigureAwait(true);
     }
 
     private void StartWinwsDirect(WinwsLaunchPlan plan)

@@ -406,7 +406,7 @@ public sealed partial class ServiceViewModel : ObservableObject
             // процессов движка. Остановка службы zapret и общего драйвера WinDivert остаётся, но это
             // явное действие пользователя, и диалог предупреждает о последствиях для других программ. ═══
             var ownedKill = OwnedProcessPolicy.BuildOwnedKillPowerShellCommand(
-                OwnedProcessPolicy.GetEngineDirectory(EngineDir));
+                EngineDir);
             var commands = "net stop zapret >nul 2>&1 & "
                 + $"powershell -NoProfile -ExecutionPolicy Bypass -Command \"{ownedKill}\" & "
                 + "net stop WinDivert >nul 2>&1 & echo Done & timeout /t 2";
