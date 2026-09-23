@@ -132,7 +132,8 @@ public partial class App : Application
                     // соблюдается и в запомненном сценарии. Раньше копия с правами запускалась ДО
                     // остановки старого процесса и лишь ждала блокировку (до 10 секунд), что при
                     // медленной остановке сервисов заканчивалось отказом запуска. ═══
-                    await StopHostAndReleaseAsync().ConfigureAwait(false);
+                    // Продолжаем на UI dispatcher: ниже вызываются WPF Shutdown/MessageBox.
+                    await StopHostAndReleaseAsync().ConfigureAwait(true);
 
                     if (RestartAsAdmin(e.Args))
                     {

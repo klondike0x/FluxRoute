@@ -255,23 +255,6 @@ public sealed partial class UpdaterService : IUpdaterService
                 return false;
             }
 
-            // ═══ Ревью 3: пин фиксируется ДО замены файлов, и ошибка записи — отказ, а не «успех»:
-            // иначе обновление считалось бы принятым, не оставив следа доверия. ═══
-            if (integrity.ShouldRecordPin)
-            {
-                try
-                {
-                    _enginePinStore.SavePin(update.Version, hash);
-                    onProgress($"🔐 Хеш версии {NormalizeVersion(update.Version)} зафиксирован для будущих обновлений.");
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    onProgress($"❌ Не удалось зафиксировать хеш версии {NormalizeVersion(update.Version)}: {ex.Message}. "
-                        + "Обновление не применено.");
-                    return false;
-                }
-            }
-
             await File.WriteAllBytesAsync(tempZip, bytes, ct).ConfigureAwait(false);
 
             // ── Шаг 2: Распаковываем в staging ────────────────────────────────────
@@ -321,7 +304,10 @@ public sealed partial class UpdaterService : IUpdaterService
             {
                 onProgress($"⚠️ Не удалось записать {staging.Failed.Count} файл(ов). Откатываемся...");
                 var rolled = TryRollback(backupDir, engineDir, onProgress);
+                var deferredRestored = RestoreDeferredUpdates(backupDir, engineDir, onProgress);
                 onProgress(rolled ? "↩️ Откат выполнен." : "❌ Откат не удался — проверьте папку .rollback вручную.");
+                if (!deferredRestored)
+                    onProgress("❌ Не удалось полностью восстановить очередь отложенного обновления; проверьте engine/pending-update.txt и файлы *.new.");
                 return false;
             }
 
@@ -334,8 +320,45 @@ public sealed partial class UpdaterService : IUpdaterService
                     + $"{string.Join(", ", staging.Deferred.Take(3))}");
             }
 
-            // ── Шаг 7: Фиксируем версию (хеш зафиксирован до установки) ───────────
+            // ── Шаг 7: Фиксируем установленную версию ────────────────────────────
             SaveLocalVersion(engineDir, update.Version);
+
+            // TOFU pin записываем только после полного применения файлов и версии.
+            // Ошибка распаковки, проверки, установки или rollback до этой точки не должна
+            // навсегда закреплять хеш архива, который фактически не был установлен.
+            if (integrity.ShouldRecordPin)
+            {
+                try
+                {
+                    _enginePinStore.SavePin(update.Version, hash);
+                    onProgress($"🔐 Хеш версии {NormalizeVersion(update.Version)} зафиксирован для будущих обновлений.");
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    onProgress($"❌ Не удалось зафиксировать хеш версии {NormalizeVersion(update.Version)}: {ex.Message}. Откатываем обновление...");
+                    var rolled = TryRollback(backupDir, engineDir, onProgress);
+                    var deferredRestored = RestoreDeferredUpdates(backupDir, engineDir, onProgress);
+                    var previousVersion = Path.Combine(backupDir, VersionFile);
+                    var currentVersion = Path.Combine(engineDir, VersionFile);
+                    try
+                    {
+                        if (File.Exists(previousVersion))
+                            File.Copy(previousVersion, currentVersion, overwrite: true);
+                        else if (File.Exists(currentVersion))
+                            File.Delete(currentVersion);
+                    }
+                    catch (Exception restoreError) when (restoreError is not OutOfMemoryException)
+                    {
+                        onProgress($"❌ Не удалось восстановить version.txt: {restoreError.Message}");
+                        rolled = false;
+                    }
+
+                    if (!rolled || !deferredRestored)
+                        onProgress("❌ Откат после ошибки сохранения pin завершён не полностью; проверьте папку engine вручную.");
+                    return false;
+                }
+            }
+
             onProgress($"✅ Обновление {NormalizeVersion(update.Version)} установлено!");
 
             // Чистим staging и backup после успешного обновления
@@ -619,6 +642,64 @@ public sealed partial class UpdaterService : IUpdaterService
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Возвращает очередь отложенной замены к состоянию до текущей попытки обновления.
+    /// Backup создан до ApplyStaging и содержит прежний marker и все прежние *.new файлы.
+    /// </summary>
+    private static bool RestoreDeferredUpdates(string backupDir, string engineDir, Action<string> onProgress)
+    {
+        var success = true;
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(engineDir, "*", SearchOption.AllDirectories)
+                         .Where(path => path.EndsWith(PendingFileUpdates.PendingSuffix, StringComparison.OrdinalIgnoreCase))
+                         .Where(path => !IsUpdaterWorkingFile(engineDir, path)))
+            {
+                try { File.Delete(file); }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    onProgress($"⚠️ Не удалось удалить отложенный файл {Path.GetRelativePath(engineDir, file)}: {ex.Message}");
+                    success = false;
+                }
+            }
+
+            var backupMarker = Path.Combine(backupDir, PendingFileUpdates.MarkerFileName);
+            var engineMarker = Path.Combine(engineDir, PendingFileUpdates.MarkerFileName);
+            if (File.Exists(engineMarker))
+                File.Delete(engineMarker);
+
+            if (!Directory.Exists(backupDir))
+                return false;
+
+            foreach (var file in Directory.EnumerateFiles(backupDir, "*", SearchOption.AllDirectories)
+                         .Where(path => path.EndsWith(PendingFileUpdates.PendingSuffix, StringComparison.OrdinalIgnoreCase)))
+            {
+                var relativePath = Path.GetRelativePath(backupDir, file);
+                var destination = Path.Combine(engineDir, relativePath);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(file, destination, overwrite: true);
+            }
+
+            if (File.Exists(backupMarker))
+                File.Copy(backupMarker, engineMarker, overwrite: true);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            onProgress($"⚠️ Не удалось восстановить очередь отложенного обновления: {ex.Message}");
+            success = false;
+        }
+
+        return success;
+    }
+
+    private static bool IsUpdaterWorkingFile(string engineDir, string path)
+    {
+        var relativePath = Path.GetRelativePath(engineDir, path);
+        var firstSegment = relativePath.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+        return firstSegment.Equals(BackupDirName, StringComparison.OrdinalIgnoreCase)
+            || firstSegment.Equals(StagingDirName, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
