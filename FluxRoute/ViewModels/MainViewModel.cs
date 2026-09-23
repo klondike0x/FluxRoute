@@ -1909,23 +1909,27 @@ public partial class MainViewModel : ObservableObject
         AiExplorationPermil = settings.Ai.ExplorationRatePermil;
         AiAutoDeleteBelowScore = settings.Ai.AutoDeleteBelowScore;
 
-        // TG Proxy — сбрасываем устаревшие дефолты
+        // TG Proxy: нормализуем только отсутствующие/недопустимые значения, пользовательские
+        // настройки сохраняем без миграций по совпадению с прежними значениями по умолчанию.
         TgProxyHost = string.IsNullOrWhiteSpace(settings.TgProxy.Host) || settings.TgProxy.Host == "0.0.0.0" ? "127.0.0.1" : settings.TgProxy.Host;
-        TgProxyPort = (settings.TgProxy.Port is 0 or 1080 or 3128 or 2080) ? "1443" : settings.TgProxy.Port.ToString();
+        // Любой допустимый порт может быть выбран пользователем. Не мигрируем 1080/3128/2080:
+        // они валидны для встроенного listener, и такая миграция теряла пользовательский порт
+        // при каждом перезапуске (issue #108).
+        TgProxyPort = settings.TgProxy.Port is >= 1 and <= 65535
+            ? settings.TgProxy.Port.ToString()
+            : "1443";
         TgProxySecret = settings.TgProxy.Secret;
         TgProxyDomain = settings.TgProxy.Domain;
         TgProxyVerbose = settings.TgProxy.Verbose;
         TgProxyPreferIPv4 = settings.TgProxy.PreferIPv4;
         const string defaultTgProxyDcIps = "4:149.154.167.220";
-        const string legacyTgProxyDcIps = "2:149.154.167.220\n4:149.154.167.220";
         string savedTgProxyDcIps = (settings.TgProxy.DcIps ?? string.Empty)
             .Replace("\r\n", "\n", StringComparison.Ordinal)
             .Replace('\r', '\n')
             .Trim();
+        // Пустое значение заменяем настройкой по умолчанию, пользовательское сохраняем.
         TgProxyDcIps = string.IsNullOrWhiteSpace(savedTgProxyDcIps)
-            || string.Equals(savedTgProxyDcIps, legacyTgProxyDcIps, StringComparison.OrdinalIgnoreCase)
             ? defaultTgProxyDcIps
-            // savedTgProxyDcIps непустой, поэтому исходное значение гарантированно есть.
             : savedTgProxyDcIps;
         TgProxyCfEnabled = settings.TgProxy.CfProxyEnabled;
         // Migrate the previous defaults: direct Telegram routes are faster for media,

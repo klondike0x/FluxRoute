@@ -101,6 +101,97 @@ public sealed class TgProxyRouteStateStoreTests : IDisposable
         Assert.False(File.Exists(StatePath + ".tmp"));
     }
 
+    [Fact]
+    public async Task AllWebSocketRoutesCooling_SkipsRetryAndAllowsTcpFallback()
+    {
+        var stateStore = new TgProxyRouteStateStore(StatePath);
+        stateStore.Save(new TgProxyRouteState(
+            new Dictionary<string, string>(),
+            new Dictionary<string, long>
+            {
+                [TgWsProxyServer.BuildRouteStateKey(2, isMedia: false, "direct:kws2.web.telegram.org")] =
+                    DateTimeOffset.UtcNow.AddMinutes(1).UtcTicks,
+                [TgWsProxyServer.BuildRouteStateKey(2, isMedia: false, "direct:kws2-1.web.telegram.org")] =
+                    DateTimeOffset.UtcNow.AddMinutes(1).UtcTicks
+            }));
+
+        await using var server = new TgWsProxyServer(routeStateStore: stateStore);
+        server.RestoreRouteState();
+        var info = new TgWsProxyProtocol.HandshakeInfo(
+            DataCenter: 2,
+            IsMedia: false,
+            IsTest: false,
+            WireDataCenter: 2,
+            ProtocolTag: TgWsProxyProtocol.IntermediateTag,
+            TransportWord: TgWsProxyProtocol.IntermediateTransport,
+            ClientKeyMaterial: new byte[TgWsProxyProtocol.KeyMaterialSize]);
+
+        var routes = server.OrderWebSocketCandidates(info, new TgWsProxyOptions
+        {
+            CloudflareEnabled = false
+        });
+
+        Assert.Empty(routes);
+    }
+
+    [Fact]
+    public void ResolveDataCenterTargets_PreservesCustomPrimaryAndAddsKnownDefaultFallback()
+    {
+        var targets = TgWsProxyServer.ResolveDataCenterTargets(2, isTest: false, new TgWsProxyOptions
+        {
+            DataCenterTargets = new Dictionary<int, string> { [2] = "149.154.167.220" }
+        });
+
+        Assert.Equal(new[] { "149.154.167.220", "149.154.167.51" }, targets);
+    }
+
+    [Fact]
+    public void ResolveDataCenterTargets_DoesNotDuplicateConfiguredDefault()
+    {
+        var targets = TgWsProxyServer.ResolveDataCenterTargets(2, isTest: false, new TgWsProxyOptions
+        {
+            DataCenterTargets = new Dictionary<int, string> { [2] = "149.154.167.51" }
+        });
+
+        Assert.Equal(new[] { "149.154.167.51" }, targets);
+    }
+
+    [Fact]
+    public async Task OrderTcpFallbackCandidates_SkipsCoolingCustomTargetAndUsesDefaultDc()
+    {
+        string[] ports = ["443", "80", "5222"];
+        var stateStore = new TgProxyRouteStateStore(StatePath);
+        stateStore.Save(new TgProxyRouteState(
+            new Dictionary<string, string>(),
+            ports.ToDictionary(
+                port => TgWsProxyServer.BuildRouteStateKey(2, false, $"tcp:149.154.167.220:{port}"),
+                _ => DateTimeOffset.UtcNow.AddMinutes(1).UtcTicks,
+                StringComparer.Ordinal)));
+
+        await using var server = new TgWsProxyServer(routeStateStore: stateStore);
+        server.RestoreRouteState();
+        var info = new TgWsProxyProtocol.HandshakeInfo(
+            DataCenter: 2,
+            IsMedia: false,
+            IsTest: false,
+            WireDataCenter: 2,
+            ProtocolTag: TgWsProxyProtocol.IntermediateTag,
+            TransportWord: TgWsProxyProtocol.IntermediateTransport,
+            ClientKeyMaterial: new byte[TgWsProxyProtocol.KeyMaterialSize]);
+
+        var candidates = server.OrderTcpFallbackCandidates(info, new TgWsProxyOptions
+        {
+            DataCenterTargets = new Dictionary<int, string> { [2] = "149.154.167.220" }
+        });
+
+        Assert.Equal(new[]
+        {
+            new TgWsProxyServer.TcpFallbackCandidate("149.154.167.51", 443, "tcp:149.154.167.51:443"),
+            new TgWsProxyServer.TcpFallbackCandidate("149.154.167.51", 80, "tcp:149.154.167.51:80"),
+            new TgWsProxyServer.TcpFallbackCandidate("149.154.167.51", 5222, "tcp:149.154.167.51:5222")
+        }, candidates);
+    }
+
     public void Dispose()
     {
         try

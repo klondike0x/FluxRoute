@@ -36,6 +36,7 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         "149.154.167.91",
         "149.154.171.5"
     ];
+    private static readonly int[] TcpFallbackPorts = [443, 80, 5222];
     private static readonly IReadOnlyDictionary<int, string> DefaultSpecialDataCenterHosts =
         new Dictionary<int, string> { [203] = "91.105.192.100" };
 
@@ -70,25 +71,30 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
     private TgWsProxyOptions? _options;
     private int _sessionId;
     private readonly TgWsProxyDnsResolver _dnsResolver;
+    private readonly TgProxyRouteStateStore _routeStateStore;
 
     /// <param name="httpClientFactory">
     /// Фабрика HTTP-клиентов приложения: резолвер DoH берёт именованный клиент из DI,
     /// а не создаёт <c>new HttpClient</c> (ревью 2).
     /// </param>
-    internal TgWsProxyServer(IHttpClientFactory? httpClientFactory = null)
+    /// <param name="routeStateStore">Хранилище маршрутов; позволяет проверять восстановленное состояние.</param>
+    internal TgWsProxyServer(
+        IHttpClientFactory? httpClientFactory = null,
+        TgProxyRouteStateStore? routeStateStore = null)
     {
         _dnsResolver = new TgWsProxyDnsResolver(
             httpClientFactory?.CreateClient(Core.Services.HttpClientNames.Doh));
+        _routeStateStore = routeStateStore ?? new TgProxyRouteStateStore();
     }
     private readonly ConcurrentDictionary<string, long> _routeCooldowns = new();
     private readonly ConcurrentDictionary<string, string> _preferredRoutes = new();
 
     // ═══ v1.7.2 (issue #104): состояние маршрутов переживает перезапуск приложения и ПК ═══
-    private readonly TgProxyRouteStateStore _routeStateStore = new();
     private int _routeStateSavePending;
 
-    private readonly record struct WebSocketCandidate(
+    internal readonly record struct WebSocketCandidate(
         string Target, string Host, string RouteKey, bool ResolveTarget, bool IsFront);
+    internal readonly record struct TcpFallbackCandidate(string Target, int Port, string RouteKey);
 
     private sealed class UpstreamDidNotRelayException(string message) : IOException(message);
 
@@ -267,7 +273,11 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                 using var crypto = TgWsProxyProtocol.CreateCrypto(info.ClientKeyMaterial, options.Secret, relayHandshake);
                 WriteLog($"#{id}: DC{info.DataCenter}{(info.IsMedia ? " media" : string.Empty)} подключение");
 
-                foreach (var candidate in OrderWebSocketCandidates(info, options))
+                var websocketCandidates = OrderWebSocketCandidates(info, options);
+                if (websocketCandidates.Count == 0)
+                    WriteLog($"#{id}: все WebSocket-маршруты DC{info.DataCenter} на паузе; пробуем TCP fallback.");
+
+                foreach (var candidate in websocketCandidates)
                 {
                     string? candidateTarget = candidate.ResolveTarget
                         ? await _dnsResolver.ResolveIpv4Async(candidate.Target, serverToken)
@@ -313,20 +323,61 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                     }
                 }
 
-                string target = ResolveDataCenterTarget(info.DataCenter, info.IsTest, options);
-                if (!string.IsNullOrWhiteSpace(target))
+                var tcpCandidates = OrderTcpFallbackCandidates(info, options);
+                if (tcpCandidates.Count == 0)
                 {
-                    try
+                    WriteLog($"#{id}: все TCP fallback-маршруты DC{info.DataCenter} на паузе.");
+                }
+                else
+                {
+                    foreach (var candidate in tcpCandidates)
                     {
-                        await BridgeTcpAsync(local, target, relayHandshake, crypto, options, serverToken);
-                        WriteLog($"#{id}: TCP fallback {target}:443 завершён");
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        WriteLog($"#{id}: TCP fallback не удался — {ex.Message}");
+                        using var tcp = options.PreferIPv4
+                            ? new TcpClient(AddressFamily.InterNetwork)
+                            : new TcpClient();
+                        tcp.NoDelay = true;
+                        tcp.ReceiveBufferSize = options.BufferSize;
+                        tcp.SendBufferSize = options.BufferSize;
+                        using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
+                        connectTimeout.CancelAfter(TimeSpan.FromSeconds(3));
+                        try
+                        {
+                            await tcp.ConnectAsync(candidate.Target, candidate.Port, connectTimeout.Token);
+                        }
+                        catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException || !serverToken.IsCancellationRequested)
+                        {
+                            MarkRouteFailure(info.DataCenter, info.IsMedia, candidate.RouteKey, isFront: false, epoch);
+                            WriteLog($"#{id}: TCP fallback {candidate.Target}:{candidate.Port} не подключился — {ex.Message}");
+                            continue;
+                        }
+
+                        try
+                        {
+                            // Once the relay handshake or client payload is sent, the MTProto
+                            // crypto stream cannot safely be replayed to another upstream. If this
+                            // endpoint fails, cool it down so a new client session tries the next one.
+                            bool relayed = await BridgeTcpAsync(local, tcp, relayHandshake, crypto, options, serverToken);
+                            if (relayed)
+                                MarkTcpRouteSuccess(info.DataCenter, info.IsMedia, candidate.RouteKey, epoch);
+                            WriteLog($"#{id}: TCP fallback {candidate.Target}:{candidate.Port} завершён");
+                        }
+                        catch (UpstreamDidNotRelayException ex)
+                        {
+                            MarkRouteFailure(info.DataCenter, info.IsMedia, candidate.RouteKey, isFront: false, epoch);
+                            WriteLog($"#{id}: TCP fallback {candidate.Target}:{candidate.Port} недоступен — {ex.Message}");
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            MarkRouteFailure(info.DataCenter, info.IsMedia, candidate.RouteKey, isFront: false, epoch);
+                            WriteLog($"#{id}: TCP fallback {candidate.Target}:{candidate.Port} завершился ошибкой — {ex.Message}");
+                        }
+                        break;
                     }
                 }
-                else WriteLog($"#{id}: для DC{info.DataCenter} нет upstream target");
             }
             catch (OperationCanceledException) when (serverToken.IsCancellationRequested) { }
             catch (EndOfStreamException) { }
@@ -449,23 +500,21 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
             throw new UpstreamDidNotRelayException("WebSocket закрылся до первого ответа Telegram");
         }
     }
-    private static async Task BridgeTcpAsync(NetworkStream local, string target,
+    internal static async Task<bool> BridgeTcpAsync(NetworkStream local, TcpClient upstream,
         byte[] relayHandshake, TgWsProxyProtocol.CryptoBridge crypto,
-        TgWsProxyOptions options, CancellationToken serverToken)
+        TgWsProxyOptions options, CancellationToken serverToken,
+        TimeSpan? firstResponseTimeout = null)
     {
-        using var upstream = options.PreferIPv4
-            ? new TcpClient(AddressFamily.InterNetwork)
-            : new TcpClient();
-        upstream.NoDelay = true;
-        upstream.ReceiveBufferSize = options.BufferSize;
-        upstream.SendBufferSize = options.BufferSize;
-        await upstream.ConnectAsync(target, 443, serverToken);
         using NetworkStream remote = upstream.GetStream();
         await remote.WriteAsync(relayHandshake.ToArray(), serverToken);
         await remote.FlushAsync(serverToken);
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
         var ct = linked.Token;
+        long firstClientByteAt = 0;
+        int upstreamResponded = 0;
+        long responseTimeoutMs = Math.Max(1, (long)(firstResponseTimeout ?? TimeSpan.FromSeconds(10)).TotalMilliseconds);
+        var noRelay = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         async Task ForwardUp()
         {
@@ -476,6 +525,7 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                 {
                     int read = await local.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
                     if (read == 0) break;
+                    Interlocked.CompareExchange(ref firstClientByteAt, Environment.TickCount64, 0);
                     byte[] plain = crypto.ClientDecrypt.Transform(buffer.AsSpan(0, read));
                     await remote.WriteAsync(crypto.UpstreamEncrypt.Transform(plain), ct);
                 }
@@ -493,6 +543,7 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                 {
                     int read = await remote.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
                     if (read == 0) break;
+                    Interlocked.Exchange(ref upstreamResponded, 1);
                     byte[] plain = crypto.UpstreamDecrypt.Transform(buffer.AsSpan(0, read));
                     await local.WriteAsync(crypto.ClientEncrypt.Transform(plain), ct);
                 }
@@ -501,15 +552,47 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
             finally { ArrayPool<byte>.Shared.Return(buffer); linked.Cancel(); }
         }
 
+        async Task MonitorFirstResponse()
+        {
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    long sentAt = Volatile.Read(ref firstClientByteAt);
+                    if (sentAt != 0 && Volatile.Read(ref upstreamResponded) == 0
+                        && Environment.TickCount64 - sentAt >= responseTimeoutMs)
+                    {
+                        noRelay.TrySetResult(true);
+                        linked.Cancel();
+                        return;
+                    }
+
+                    await Task.Delay(100, ct);
+                }
+            }
+            catch (OperationCanceledException) { }
+        }
+
         Task upstreamTask = ForwardUp();
         Task clientTask = ForwardDown();
-        await Task.WhenAny(upstreamTask, clientTask);
+        Task monitorTask = MonitorFirstResponse();
+        Task first = await Task.WhenAny(upstreamTask, clientTask, noRelay.Task);
+        bool noRelayTriggered = first == noRelay.Task;
         linked.Cancel();
 
         // Wait for both directions before disposing the upstream socket and crypto.
-        try { await Task.WhenAll(upstreamTask, clientTask); } catch { }
+        try { await Task.WhenAll(upstreamTask, clientTask, monitorTask); } catch { }
+
+        if (noRelayTriggered)
+            throw new UpstreamDidNotRelayException("Telegram не ответил через TCP-маршрут за 10 секунд");
+
+        if ((first == clientTask || first == upstreamTask) && Volatile.Read(ref upstreamResponded) == 0
+            && Volatile.Read(ref firstClientByteAt) != 0)
+            throw new UpstreamDidNotRelayException("TCP-маршрут закрылся до первого ответа Telegram");
+
+        return Volatile.Read(ref upstreamResponded) != 0;
     }
-    private IReadOnlyList<WebSocketCandidate> OrderWebSocketCandidates(
+    internal IReadOnlyList<WebSocketCandidate> OrderWebSocketCandidates(
         TgWsProxyProtocol.HandshakeInfo info, TgWsProxyOptions options)
     {
         int dc = TgWsProxyProtocol.GetWebSocketDataCenter(info.DataCenter);
@@ -518,7 +601,10 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         var fresh = candidates
             .Where(candidate => !IsRouteCooling(dc, info.IsMedia, candidate.RouteKey))
             .ToList();
-        if (fresh.Count == 0) fresh = candidates;
+        // Не сбрасываем cooldown всех маршрутов одновременно: иначе при полном отказе upstream
+        // каждая новая сессия снова перебирала бы те же WS-хосты. Пока паузы активны, сразу
+        // переходим к TCP fallback; после истечения cooldown выбор WS-маршрутов возобновится.
+        if (fresh.Count == 0) return [];
 
         if (_preferredRoutes.TryGetValue(preferenceKey, out string? preferred))
         {
@@ -527,6 +613,20 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         }
 
         return fresh;
+    }
+
+    internal IReadOnlyList<TcpFallbackCandidate> OrderTcpFallbackCandidates(
+        TgWsProxyProtocol.HandshakeInfo info, TgWsProxyOptions options)
+    {
+        int dc = TgWsProxyProtocol.GetWebSocketDataCenter(info.DataCenter);
+        return ResolveDataCenterTargets(info.DataCenter, info.IsTest, options)
+            .SelectMany(target => TcpFallbackPorts.Select(port =>
+            {
+                string routeKey = $"tcp:{target}:{port}";
+                return new TcpFallbackCandidate(target, port, routeKey);
+            }))
+            .Where(candidate => !IsRouteCooling(dc, info.IsMedia, candidate.RouteKey))
+            .ToArray();
     }
 
     private IReadOnlyList<WebSocketCandidate> BuildWebSocketCandidates(
@@ -624,11 +724,20 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         ScheduleRouteStateSave();
     }
 
+    private void MarkTcpRouteSuccess(int dataCenter, bool isMedia, string routeKey, long epoch)
+    {
+        if (epoch != Volatile.Read(ref _epoch))
+            return;
+
+        _routeCooldowns.TryRemove(BuildRouteStateKey(dataCenter, isMedia, routeKey), out _);
+        ScheduleRouteStateSave();
+    }
+
     /// <summary>
     /// Восстанавливает сохранённые маршруты: последний удачный становится первым кандидатом,
     /// а неудачные с прошлого запуска остаются в паузе (issue #104).
     /// </summary>
-    private void RestoreRouteState()
+    internal void RestoreRouteState()
     {
         var state = _routeStateStore.Load();
         long nowTicks = DateTimeOffset.UtcNow.UtcTicks;
@@ -693,11 +802,29 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
             cooldowns));
     }
 
-    private static string ResolveDataCenterTarget(int dataCenter, bool isTest, TgWsProxyOptions options)
+    internal static IReadOnlyList<string> ResolveDataCenterTargets(
+        int dataCenter, bool isTest, TgWsProxyOptions options)
     {
         if (options.DataCenterTargets.TryGetValue(dataCenter, out string? configured)
             && !string.IsNullOrWhiteSpace(configured))
-            return configured.Trim();
+        {
+            string customTarget = configured.Trim();
+            string defaultTarget = ResolveDefaultDataCenterTarget(dataCenter, isTest);
+            return string.IsNullOrWhiteSpace(defaultTarget)
+                || string.Equals(customTarget, defaultTarget, StringComparison.OrdinalIgnoreCase)
+                    ? [customTarget]
+                    : [customTarget, defaultTarget];
+        }
+
+        string target = ResolveDefaultDataCenterTarget(dataCenter, isTest);
+        return string.IsNullOrWhiteSpace(target) ? [] : [target];
+    }
+
+    private static string ResolveDataCenterTarget(int dataCenter, bool isTest, TgWsProxyOptions options) =>
+        ResolveDataCenterTargets(dataCenter, isTest, options).FirstOrDefault() ?? string.Empty;
+
+    private static string ResolveDefaultDataCenterTarget(int dataCenter, bool isTest)
+    {
         if (!isTest && DefaultSpecialDataCenterHosts.TryGetValue(dataCenter, out string? special))
             return special;
         if (isTest)

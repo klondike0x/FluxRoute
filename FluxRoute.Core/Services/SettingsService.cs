@@ -168,7 +168,7 @@ public sealed class TgProxySettings
     public bool AutoStartOnAppLaunch { get; set; } = true;
 
     // DC → IP
-    public string DcIps { get; set; } = "2:149.154.167.220\n4:149.154.167.220";
+    public string DcIps { get; set; } = "4:149.154.167.220";
 
     // Cloudflare Proxy
     public bool CfProxyEnabled { get; set; } = true;

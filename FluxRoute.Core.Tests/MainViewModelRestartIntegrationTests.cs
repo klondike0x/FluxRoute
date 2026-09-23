@@ -136,6 +136,39 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         }
     }
 
+    [Fact]
+    public void TgProxySettings_Reload_PreservesUserPortDcTargetsAndSecret()
+    {
+        const string dcIps = "2:149.154.167.220\n4:149.154.167.220";
+        const string secret = "dd00112233445566778899aabbccddeeff";
+        var vm = CreateViewModel(new TgProxySettings
+        {
+            Port = 1080,
+            DcIps = dcIps,
+            Secret = secret,
+            AutoStartOnAppLaunch = false
+        });
+
+        try
+        {
+            Assert.Equal("1080", vm.TgProxyPort);
+            Assert.Equal(dcIps, vm.TgProxyDcIps);
+            Assert.Equal(secret, vm.TgProxySecret);
+
+            // Симулируем сохранение перед закрытием и повторное чтение после перезапуска.
+            vm.SaveSettings();
+            var reloaded = new SettingsService(_root).Load().TgProxy;
+
+            Assert.Equal(1080, reloaded.Port);
+            Assert.Equal(dcIps, reloaded.DcIps);
+            Assert.Equal(secret, reloaded.Secret);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
     /// <summary>
     /// Ревью 9–10 (среднее): неудачный ручной запуск (стратегия не выбрана) не должен восстанавливать
     /// бюджет и снимать признак «остановлено пользователем»: иначе цикл перезапусков (issue #99)
@@ -633,7 +666,10 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
 
     private MainViewModel CreateViewModel() => CreateViewModel(CreateWinDivertInspectorMock().Object);
 
-    private MainViewModel CreateViewModel(IWinDivertStateInspector inspector)
+    private MainViewModel CreateViewModel(TgProxySettings tgProxySettings) =>
+        CreateViewModel(CreateWinDivertInspectorMock().Object, tgProxySettings);
+
+    private MainViewModel CreateViewModel(IWinDivertStateInspector inspector, TgProxySettings? tgProxySettings = null)
     {
         var engineDir = Path.Combine(_root, "engine");
         if (Directory.Exists(engineDir))
@@ -644,7 +680,7 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         {
             FirstRunComplete = true,
             // Прокси и автозапуск профиля в тесте ничего не запускают.
-            TgProxy = new TgProxySettings { AutoStartOnAppLaunch = false, Secret = string.Empty },
+            TgProxy = tgProxySettings ?? new TgProxySettings { AutoStartOnAppLaunch = false, Secret = string.Empty },
             TaskSchedulerAutoStart = false,
             AutoStartEnabled = false,
             AutoLaunchProfile = false,
