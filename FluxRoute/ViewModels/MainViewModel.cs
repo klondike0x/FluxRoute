@@ -256,18 +256,24 @@ public partial class MainViewModel : ObservableObject
             return Hostlists.SavePendingEdits();
         }
 
+        DispatcherOperation<HostlistPendingEditsResult> saveOperation =
+            dispatcher.InvokeAsync(() => Hostlists.SavePendingEdits());
         try
         {
-            return await dispatcher
-                .InvokeAsync(() => Hostlists.SavePendingEdits())
-                .Task
+            return await saveOperation.Task
                 .WaitAsync(UiThreadTimeout)
                 .ConfigureAwait(true);
         }
         catch (TimeoutException)
         {
-            Debug.WriteLine("Сохранение правок хостлистов: UI-поток не ответил — сохраняем на текущем потоке.");
-            return Hostlists.SavePendingEdits();
+            // Если callback ещё в очереди, снимаем его. Если уже выполняется, не запускаем
+            // параллельное сохранение из worker-потока: SavePendingEdits меняет WPF-bound state.
+            bool wasAborted = saveOperation.Abort()
+                || saveOperation.Status == DispatcherOperationStatus.Aborted;
+            Debug.WriteLine(wasAborted
+                ? "Сохранение правок хостлистов: UI-поток не ответил — queued save отменён."
+                : "Сохранение правок хостлистов: UI-поток не ответил — save уже выполняется, fallback пропущен.");
+            return HostlistPendingEditsResult.NotPreserved;
         }
     }
 

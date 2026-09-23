@@ -29,6 +29,18 @@ public sealed class UpdaterServiceTests : IDisposable
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
     }
 
+    [Theory]
+    [InlineData(32, true)]
+    [InlineData(33, true)]
+    [InlineData(5, false)]
+    [InlineData(112, false)]
+    public void IsSharingOrLockViolation_DefersOnlyFileLocks(int nativeError, bool expected)
+    {
+        var exception = new IOException("simulated file update error", unchecked((int)(0x80070000u | (uint)nativeError)));
+
+        Assert.Equal(expected, UpdaterService.IsSharingOrLockViolation(exception));
+    }
+
     // ── GetLocalVersion ──
 
     [Fact]

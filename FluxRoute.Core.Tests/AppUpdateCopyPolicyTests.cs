@@ -74,6 +74,14 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
     }
 
     [Fact]
+    public void BuildTouchSourceCommand_EscapesPercentForBatch()
+    {
+        var command = AppUpdateCopyPolicy.BuildTouchSourceCommand(@"C:\Apps\%TEMP%\FluxRoute");
+
+        Assert.Contains(@"C:\Apps\%%TEMP%%\FluxRoute", command, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void BuildRobocopyCommand_QuotesAllPathsAndEscapesPercent()
     {
         var command = AppUpdateCopyPolicy.BuildRobocopyCommand(

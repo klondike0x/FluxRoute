@@ -546,6 +546,14 @@ public sealed partial class UpdaterService : IUpdaterService
     /// <summary>Итог применения staging: файлы с ошибкой и файлы, замену которых отложили.</summary>
     internal sealed record StagingApplyResult(List<string> Failed, List<string> Deferred);
 
+    /// <summary>Только блокировки файла допускают отложенную замену при следующем запуске.</summary>
+    internal static bool IsSharingOrLockViolation(IOException exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        var win32Error = exception.HResult & 0xFFFF;
+        return win32Error is 32 or 33; // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+    }
+
     /// <summary>Удаляет временный файл, не роняя обновление при ошибке (ревью 5).</summary>
     private static void TryDeleteFile(string path)
     {
@@ -585,7 +593,7 @@ public sealed partial class UpdaterService : IUpdaterService
                 File.Copy(file, tmp, overwrite: true);
                 File.Move(tmp, destFile, overwrite: true);
             }
-            catch (Exception writeError) when (writeError is IOException or UnauthorizedAccessException)
+            catch (IOException writeError) when (IsSharingOrLockViolation(writeError))
             {
                 // ═══ Ревью 4: занятый файл откладываем — его заменит приложение при следующем
                 // запуске (PendingFileUpdates), без остановки чужого драйвера и чужих процессов. ═══
@@ -602,6 +610,14 @@ public sealed partial class UpdaterService : IUpdaterService
                     onProgress($"⚠️ Не удалось отложить {relativePath}: {ex.Message}");
                     failedFiles.Add(relativePath);
                 }
+            }
+            catch (Exception writeError) when (writeError is IOException or UnauthorizedAccessException)
+            {
+                // ACL, read-only, диск заполнен и прочие постоянные ошибки не исправятся при
+                // следующем запуске. Считаем их ошибкой применения, чтобы инициировать rollback.
+                TryDeleteFile(destFile + ".upd");
+                onProgress($"⚠️ Не удалось записать {relativePath}: {writeError.Message}");
+                failedFiles.Add(relativePath);
             }
         }
 

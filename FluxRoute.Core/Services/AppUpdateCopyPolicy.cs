@@ -110,7 +110,9 @@ public static class AppUpdateCopyPolicy
     public static string BuildTouchSourceCommand(string sourceDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceDirectory);
-        var escaped = Path.TrimEndingDirectorySeparator(Path.GetFullPath(sourceDirectory)).Replace("'", "''");
+        var escaped = Path.TrimEndingDirectorySeparator(Path.GetFullPath(sourceDirectory))
+            .Replace("%", "%%", StringComparison.Ordinal)
+            .Replace("'", "''", StringComparison.Ordinal);
 
         return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-ChildItem -LiteralPath '"
             + escaped
