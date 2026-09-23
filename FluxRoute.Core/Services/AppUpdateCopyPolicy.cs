@@ -61,8 +61,8 @@ public static class AppUpdateCopyPolicy
     public static string BuildRobocopyCommand(string sourceDirectory, string targetDirectory)
     {
         var quoted = BuildRobocopyArguments(sourceDirectory, targetDirectory)
-            .Select(argument => argument.Contains(' ', StringComparison.Ordinal) && !argument.StartsWith('/')
-                ? $"\"{argument}\""
+            .Select(argument => !argument.StartsWith('/')
+                ? $"\"{argument.Replace("%", "%%", StringComparison.Ordinal)}\""
                 : argument);
 
         return string.Join(' ', quoted);

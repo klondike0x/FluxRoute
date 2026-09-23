@@ -51,13 +51,44 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
     }
 
     [Fact]
-    public void BuildRobocopyCommand_QuotesPathsWithSpaces()
+    public void BuildRobocopyCommand_QuotesAllPathsAndEscapesPercent()
     {
-        var command = AppUpdateCopyPolicy.BuildRobocopyCommand(@"C:\Program Files\FluxRoute", @"C:\dst");
+        var command = AppUpdateCopyPolicy.BuildRobocopyCommand(
+            @"C:\Tools&Utilities\FluxRoute%Build",
+            @"C:\Program Files\FluxRoute&Stable");
 
-        Assert.Contains("\"C:\\Program Files\\FluxRoute\"", command, StringComparison.Ordinal);
-        Assert.Contains("/XD engine mods", command, StringComparison.Ordinal);
+        Assert.Contains("\"C:\\Tools&Utilities\\FluxRoute%%Build\"", command, StringComparison.Ordinal);
+        Assert.Contains("\"C:\\Program Files\\FluxRoute&Stable\"", command, StringComparison.Ordinal);
+        Assert.Contains("/XD \"engine\" \"mods\"", command, StringComparison.Ordinal);
         Assert.DoesNotContain("xcopy", command, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task BuildRobocopyCommand_CopiesFromAndToPathsWithCmdMetacharacters()
+    {
+        var source = Path.Combine(_root, "Source&Utilities%Build");
+        var target = Path.Combine(_root, "Target&Utilities%Build");
+        Directory.CreateDirectory(source);
+        Directory.CreateDirectory(target);
+        await File.WriteAllTextAsync(Path.Combine(source, "payload.txt"), "expected payload");
+
+        var batchPath = Path.Combine(_root, "copy-with-metacharacters.bat");
+        var command = AppUpdateCopyPolicy.BuildRobocopyCommand(source, target);
+        await File.WriteAllTextAsync(
+            batchPath,
+            $"@echo off\r\nrobocopy {command}\r\nexit /b %ERRORLEVEL%\r\n");
+
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = _root,
+            ArgumentList = { "/c", batchPath }
+        })!;
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+
+        Assert.True(AppUpdateCopyPolicy.IsCopySuccessful(process.ExitCode), $"robocopy завершился с кодом {process.ExitCode}");
+        Assert.Equal("expected payload", await File.ReadAllTextAsync(Path.Combine(target, "payload.txt")));
     }
 
     [Theory]

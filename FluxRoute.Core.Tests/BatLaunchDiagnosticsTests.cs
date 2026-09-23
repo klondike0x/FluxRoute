@@ -24,7 +24,7 @@ public sealed class BatLaunchDiagnosticsTests : IDisposable
         var (rewritten, changed) = BatLaunchDiagnostics.RewriteStartCommand(line);
 
         Assert.True(changed);
-        Assert.StartsWith("start /B ", rewritten, StringComparison.Ordinal);
+        Assert.StartsWith("start \"\" /B ", rewritten, StringComparison.Ordinal);
         Assert.Contains("\"%BIN%winws.exe\"", rewritten, StringComparison.Ordinal);
         Assert.Contains("--wf-tcp=443", rewritten, StringComparison.Ordinal);
         Assert.EndsWith("^", rewritten, StringComparison.Ordinal);
@@ -62,7 +62,7 @@ public sealed class BatLaunchDiagnosticsTests : IDisposable
         Assert.Equal(1, result.RewrittenStartCommands);
 
         var content = File.ReadAllText(result.BatPath, Encoding.UTF8);
-        Assert.Contains("start /B ", content, StringComparison.Ordinal);
+        Assert.Contains("start \"\" /B ", content, StringComparison.Ordinal);
         Assert.DoesNotContain("%~dp0", content, StringComparison.Ordinal);
         Assert.DoesNotContain("%~n0", content, StringComparison.Ordinal);
         Assert.Contains(Path.GetDirectoryName(profilePath)!, content, StringComparison.OrdinalIgnoreCase);
@@ -97,7 +97,7 @@ public sealed class BatLaunchDiagnosticsTests : IDisposable
     }
 
     /// <summary>
-    /// Реальная проверка механизма: копия профиля со <c>start /B</c> доносит stdout и stderr
+    /// Реальная проверка механизма: копия профиля со <c>start "" /B</c> доносит stdout и stderr
     /// дочернего процесса до перенаправленных потоков родителя, а исходный профиль со
     /// <c>start "…" /min</c> — нет (именно это и было причиной потери диагностики winws.exe).
     /// </summary>

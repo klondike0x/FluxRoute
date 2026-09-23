@@ -149,7 +149,9 @@ public static class BatLaunchDiagnostics
             return (line, false);
 
         var indentation = line[..(line.Length - trimmed.Length)];
-        var rewritten = $"{indentation}start /B {remainder}".TrimEnd();
+        // Пустой заголовок обязателен: иначе первый аргумент в кавычках cmd.exe считает заголовком,
+        // а не путём к exe (Codex P1, ревью 1.7.2).
+        var rewritten = $"{indentation}start \"\" /B {remainder}".TrimEnd();
 
         // Сохраняем «^» в конце строки как признак продолжения команды.
         if (line.TrimEnd().EndsWith('^'))
