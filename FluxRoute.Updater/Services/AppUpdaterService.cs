@@ -792,26 +792,19 @@ public class AppUpdaterService : IAppUpdaterService
             await File.WriteAllTextAsync(batPath, bat, System.Text.Encoding.UTF8, ct);
 
             // ── 4. Снимаем защиту и запускаем bat через ShellExecute ───────
-            // Сначала пробуем остановить движки и службу драйвера без повышения прав: обычно защиту
-            // поднимало само приложение, и замена проходит без запроса UAC. Если winws остался или
-            // жива kernel-служба WinDivert (у неё нет своего процесса — проверка только по именам
-            // процессов её не видела), BAT без прав не сможет их снять, дойдёт до ветки отмены и
-            // молча запустит прежнюю версию, хотя UI уже отрапортовал успех (Codex P1, ревью #76).
-            // ═══ Ревью 4: только свои процессы движка; общая служба WinDivert не останавливается. ═══
+            // Сначала пробуем остановить только свои процессы движка без повышения прав. Если
+            // собственный winws остался (например, он запущен с правами администратора), BAT нужен UAC.
+            // Общую службу WinDivert не останавливаем, поэтому её состояние на решение о правах не влияет.
             UpdateElevationPolicy.StopEnginesBestEffort(OwnedProcessPolicy.GetEngineDirectory(exeDir), onProgress);
-            // ═══ Ревью 6: проверяем только свои процессы движка (по каталогу установки). ═══
             var launcherEngineDirectory = OwnedProcessPolicy.GetEngineDirectory(exeDir);
 
-            // ═══ Ревью 8: проверка «защита ещё работает» выполняется асинхронно — 5-секундное
-            // синхронное ожидание sc query убрано из пути обновления. ═══
-            var protectionRunning = await UpdateElevationPolicy
-                .IsProtectionRunningAsync(launcherEngineDirectory, ct)
-                .ConfigureAwait(false);
+            var ownedEngineProcessStillRunning = UpdateElevationPolicy
+                .IsEngineProcessRunning(launcherEngineDirectory);
 
             var launch = UpdateElevationPolicy.PreparePortableLaunch(
                 batPath,
                 UpdateElevationPolicy.IsProcessElevated,
-                () => protectionRunning);
+                () => ownedEngineProcessStillRunning);
 
             onProgress(string.Equals(launch.Verb, "runas", StringComparison.Ordinal)
                 ? "🔐 Защита запущена с правами администратора — запрашиваем права для её остановки..."

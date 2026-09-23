@@ -68,9 +68,9 @@ public partial class App : Application
         // погасить защиту второго (раньше — глобальным taskkill winws.exe, сейчас такого нет).
         _singleInstance = new SingleInstanceCoordinator();
 
-        // ═══ Ревью 5: ожидание предыдущего процесса (перезапуск с правами/после обновления)
-        // асинхронное — UI-поток не блокируется на время ожидания блокировки. ═══
-        if (!await _singleInstance.TryAcquireAsync().ConfigureAwait(true))
+        // Обычный повторный запуск должен сразу запросить активацию первого экземпляра.
+        // Контролируемые перезапуски дожидаются выхода старого процесса до старта новой копии.
+        if (!await _singleInstance.TryAcquireAsync(timeoutMs: 0).ConfigureAwait(true))
         {
             Log.Warning("FluxRoute уже запущен — второй экземпляр завершается и показывает окно первого.");
             _singleInstance.RequestActivation();
