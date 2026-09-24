@@ -29,6 +29,16 @@ public sealed class MainViewModelIntegrationCollection;
 [Collection("MainViewModelIntegration")]
 public sealed class MainViewModelRestartIntegrationTests : IDisposable
 {
+    [Fact]
+    public void ZapretLogSection_IncludesLaunchDiagnosticsForExport()
+    {
+        var section = MainViewModel.BuildZapretLogSection(["winws exited immediately", "WinDivert state: RUNNING"]);
+
+        Assert.Contains("Лог Zapret / WinDivert", section, StringComparison.Ordinal);
+        Assert.Contains("winws exited immediately", section, StringComparison.Ordinal);
+        Assert.Contains("WinDivert state: RUNNING", section, StringComparison.Ordinal);
+    }
+
     private readonly string _root = Path.Combine(Path.GetTempPath(), "FluxRouteVmRestart", Guid.NewGuid().ToString("N"));
 
     public MainViewModelRestartIntegrationTests() => Directory.CreateDirectory(_root);

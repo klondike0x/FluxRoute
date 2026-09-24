@@ -220,7 +220,10 @@ public partial class MainViewModel
                 return;
             }
 
-            var repairGeneration = _protectionLifecycle.Generation;
+            // Нажатие «Восстановить» — явное намерение снова запустить защиту: оно снимает
+            // прежний user-stop barrier. Новый Stop во время ожидания создаст следующее поколение
+            // и всё ещё отменит это восстановление.
+            var repairGeneration = _protectionLifecycle.BeginStart();
             if (IsRunning)
             {
                 repairGeneration = StopProtection(userInitiated: false);
@@ -282,7 +285,9 @@ public partial class MainViewModel
                 return;
             }
 
-            var recoveryGeneration = _protectionLifecycle.Generation;
+            // Подтверждённое полное восстановление — явная команда запуска; снимаем старый Stop
+            // до асинхронной очистки, чтобы последующий Stop пользователя мог отменить восстановление.
+            var recoveryGeneration = _protectionLifecycle.BeginStart();
             if (IsRunning)
                 recoveryGeneration = StopProtection(userInitiated: false);
 

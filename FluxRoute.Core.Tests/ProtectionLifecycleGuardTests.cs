@@ -13,6 +13,24 @@ namespace FluxRoute.Core.Tests;
 public sealed class ProtectionLifecycleGuardTests
 {
     [Fact]
+    public void BeginStart_AfterUserStop_AllowsExplicitRecoveryStart()
+    {
+        var guard = new ProtectionLifecycleGuard();
+        guard.BeginStop(userInitiated: true);
+        Assert.True(guard.StoppedByUser);
+
+        var recoveryGeneration = guard.BeginStart();
+
+        Assert.False(guard.StoppedByUser);
+        Assert.True(guard.TryBeginGuardedStart(
+            recoveryGeneration,
+            ProtectionRestartKind.Interactive,
+            nowMilliseconds: 1,
+            useLimiter: false,
+            out _));
+    }
+
+    [Fact]
     public void DeferredStart_IsAllowed_WhenNothingChanged()
     {
         var guard = new ProtectionLifecycleGuard();

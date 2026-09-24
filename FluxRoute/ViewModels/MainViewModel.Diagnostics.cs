@@ -58,6 +58,7 @@ public partial class MainViewModel
             sb.AppendLine();
             sb.AppendLine("── Системный лог ──");
             foreach (var line in Logs) sb.AppendLine(line);
+            sb.Append(BuildZapretLogSection(ZapretLogs));
             sb.AppendLine();
             sb.AppendLine("── Лог оркестратора ──");
             foreach (var line in OrchestratorLogs) sb.AppendLine(line);
@@ -98,6 +99,10 @@ public partial class MainViewModel
                 writer.WriteLine(new string('─', 60));
                 foreach (var line in Logs) writer.WriteLine(line);
             }
+
+            var zapretLogEntry = zip.CreateEntry("zapret_log.txt");
+            using (var writer = new StreamWriter(zapretLogEntry.Open(), Encoding.UTF8))
+                writer.Write(BuildZapretLogSection(ZapretLogs));
 
             var orchEntry = zip.CreateEntry("orchestrator_log.txt");
             using (var writer = new StreamWriter(orchEntry.Open(), Encoding.UTF8))
@@ -335,6 +340,17 @@ public partial class MainViewModel
     }
     private string BuildDiagnosticsText() =>
         Diagnostics.BuildDiagnosticsText(AppVersion, StatusText, RunningScriptName, PidText, UptimeText, OrchestratorRunning);
+
+    internal static string BuildZapretLogSection(IEnumerable<string> lines)
+    {
+        ArgumentNullException.ThrowIfNull(lines);
+        var builder = new StringBuilder();
+        builder.AppendLine("── Лог Zapret / WinDivert ──");
+        foreach (var line in lines)
+            builder.AppendLine(line);
+        builder.AppendLine();
+        return builder.ToString();
+    }
 
     // ══════════════════════════════════════════════════════════════
     //  ▶ EXTENDED DIAGNOSTICS (кнопка на вкладке "Диагностика")
