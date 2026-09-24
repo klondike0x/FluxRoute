@@ -16,8 +16,9 @@ internal sealed class TgWsProxyDnsResolver : IDisposable
     /// </summary>
     private static readonly string[] DefaultDohEndpoints =
     [
-        "https://cloudflare-dns.com/dns-query?ct=application/dns-json",
-        "https://dns.google/resolve"
+        // IP literals avoid making the fallback depend on the system DNS resolver it replaces.
+        "https://1.1.1.1/dns-query?ct=application/dns-json",
+        "https://8.8.8.8/resolve"
     ];
 
     private readonly HttpClient _http;

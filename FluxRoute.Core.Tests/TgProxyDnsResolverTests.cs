@@ -108,6 +108,29 @@ public sealed class TgProxyDnsResolverTests
     }
 
     [Fact]
+    public async Task ResolveIpv4Async_DefaultDohEndpointsUseBootstrapIndependentIpAddresses()
+    {
+        var endpoints = new List<Uri>();
+        using var resolver = new TgWsProxyDnsResolver(
+            dohHandler: new StubHandler(request =>
+            {
+                endpoints.Add(request.RequestUri!);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+            }),
+            systemResolver: (_, _) => throw new SocketException());
+
+        Assert.Null(await resolver.ResolveIpv4Async("kws2.web.telegram.org", CancellationToken.None));
+
+        Assert.Collection(endpoints,
+            first =>
+            {
+                Assert.Equal("1.1.1.1", first.Host);
+                Assert.Contains("ct=application/dns-json", first.Query, StringComparison.OrdinalIgnoreCase);
+            },
+            second => Assert.Equal("8.8.8.8", second.Host));
+    }
+
+    [Fact]
     public async Task ResolveIpv4Async_CachesAnswer_BetweenCalls()
     {
         var calls = 0;

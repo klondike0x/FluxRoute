@@ -86,6 +86,18 @@ public sealed class EngineProcessOwnershipTests
     }
 
     [Fact]
+    public void UpdaterOwnedProcessCommands_EscapePercentForBatch()
+    {
+        var engineDirectory = Path.Combine(Path.GetTempPath(), "FluxRoute%TEMP%", "engine");
+
+        var kill = OwnedProcessPolicy.BuildOwnedKillPowerShellCommand(engineDirectory);
+        var check = OwnedProcessPolicy.BuildOwnedRunningCheckPowerShellCommand(engineDirectory);
+
+        Assert.Contains("FluxRoute%%TEMP%%", kill, StringComparison.Ordinal);
+        Assert.Contains("FluxRoute%%TEMP%%", check, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RealMachine_OwnershipCheck_DoesNotThrow()
     {
         // Проверка реальной системы: путь получается без MainModule, поэтому чужие процессы с правами

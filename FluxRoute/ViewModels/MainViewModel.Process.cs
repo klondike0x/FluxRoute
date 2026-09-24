@@ -1070,17 +1070,26 @@ public partial class MainViewModel
     /// завершается, единственный экземпляр освобождать нельзя — иначе новая копия стартует при ещё
     /// работающем старом движке. Выполняется в фоне, чтобы не блокировать UI-поток (ревью 10). ═══
     /// </summary>
-    private static Task WaitForExitAsync(Process process, int milliseconds) =>
+    private static Task<bool> WaitForExitAsync(int pid, int milliseconds) =>
         Task.Run(() =>
         {
             try
             {
-                if (!process.WaitForExit(milliseconds))
-                    Debug.WriteLine($"Процесс {process.Id} не завершился за {milliseconds} мс.");
+                using var process = Process.GetProcessById(pid);
+                bool exited = process.WaitForExit(milliseconds);
+                if (!exited)
+                    Debug.WriteLine($"Процесс {pid} не завершился за {milliseconds} мс.");
+                return exited;
+            }
+            catch (ArgumentException)
+            {
+                // Процесс уже завершился до того, как worker открыл его по PID.
+                return true;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                Debug.WriteLine($"Ожидание завершения процесса {process.Id} не выполнено: {ex.Message}");
+                Debug.WriteLine($"Ожидание завершения процесса {pid} не выполнено: {ex.Message}");
+                return false;
             }
         });
 
@@ -1198,30 +1207,34 @@ public partial class MainViewModel
     /// освобождать единственный экземпляр можно только когда своих процессов защиты не осталось.
     /// Число попыток ограничено, чтобы завершение не превращалось в вечное ожидание (ревью 12).
     /// </summary>
-    private async Task EnsureOwnedProcessesStoppedAsync(IReadOnlyCollection<Task> waits)
+    private async Task EnsureOwnedProcessesStoppedAsync(IReadOnlyCollection<Task<bool>> waits)
     {
         var currentWaits = waits;
 
         for (var attempt = 0; attempt < MaxOwnedProcessStopAttempts; attempt++)
         {
-            if (currentWaits.Count == 0)
-                break;
-
-            try
+            if (currentWaits.Count > 0)
             {
-                await Task.WhenAll(currentWaits)
-                    .WaitAsync(TimeSpan.FromMilliseconds(ProcessExitWaitMs + 1000))
-                    .ConfigureAwait(true);
-                break;
-            }
-            catch (TimeoutException)
-            {
-                Debug.WriteLine($"Попытка {attempt + 1}: свои процессы защиты ещё не завершились.");
+                try
+                {
+                    bool[] exited = await Task.WhenAll(currentWaits)
+                        .WaitAsync(TimeSpan.FromMilliseconds(ProcessExitWaitMs + 1000))
+                        .ConfigureAwait(true);
+                    if (exited.Any(result => !result))
+                        Debug.WriteLine($"Попытка {attempt + 1}: ожидание сообщило, что процесс ещё жив.");
+                }
+                catch (TimeoutException)
+                {
+                    Debug.WriteLine($"Попытка {attempt + 1}: свои процессы защиты ещё не завершились.");
+                }
             }
 
             var remaining = await Task.Run(CollectOwnedProtectionProcesses).ConfigureAwait(true);
             if (remaining.Count == 0)
                 return;
+
+            if (attempt == MaxOwnedProcessStopAttempts - 1)
+                break;
 
             foreach (var process in remaining)
             {
@@ -1235,7 +1248,7 @@ public partial class MainViewModel
                 }
             }
 
-            currentWaits = remaining.Select(process => WaitForExitAsync(process, ProcessExitWaitMs)).ToList();
+            currentWaits = remaining.Select(process => WaitForExitAsync(process.Id, ProcessExitWaitMs)).ToList();
             foreach (var process in remaining)
                 process.Dispose();
         }
@@ -1524,14 +1537,14 @@ public partial class MainViewModel
     {
         var processes = await Task.Run(CollectOwnedProtectionProcesses).ConfigureAwait(true);
         var killed = processes.Count;
-        var waits = new List<Task>(processes.Count);
+        var waits = new List<Task<bool>>(processes.Count);
 
         foreach (var process in processes)
         {
             try
             {
                 process.Kill(entireProcessTree: true);
-                waits.Add(WaitForExitAsync(process, ProcessExitWaitMs));
+                waits.Add(WaitForExitAsync(process.Id, ProcessExitWaitMs));
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {

@@ -139,6 +139,9 @@ public static class BatLaunchDiagnostics
         }
 
         var remainder = writer.ToString();
+        bool hasContinuation = line.TrimEnd().EndsWith('^');
+        if (hasContinuation && remainder.TrimEnd().EndsWith('^'))
+            remainder = remainder.TrimEnd()[..^1].TrimEnd();
         // Убираем ключи окна, несовместимые с /B (наследование консоли).
         foreach (var windowSwitch in new[] { "/min", "/max", "/wait", "/i", "/high", "/low", "/normal", "/realtime", "/abovenormal", "/belownormal" })
         {
@@ -154,7 +157,7 @@ public static class BatLaunchDiagnostics
         var rewritten = $"{indentation}start \"\" /B {remainder}".TrimEnd();
 
         // Сохраняем «^» в конце строки как признак продолжения команды.
-        if (line.TrimEnd().EndsWith('^'))
+        if (hasContinuation)
             rewritten += " ^";
 
         return (rewritten, true);

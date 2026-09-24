@@ -28,6 +28,7 @@ public sealed class BatLaunchDiagnosticsTests : IDisposable
         Assert.Contains("\"%BIN%winws.exe\"", rewritten, StringComparison.Ordinal);
         Assert.Contains("--wf-tcp=443", rewritten, StringComparison.Ordinal);
         Assert.EndsWith("^", rewritten, StringComparison.Ordinal);
+        Assert.False(rewritten.TrimEnd().EndsWith("^ ^", StringComparison.Ordinal));
         Assert.DoesNotContain("/min", rewritten, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("zapret:", rewritten, StringComparison.OrdinalIgnoreCase);
     }
@@ -88,6 +89,27 @@ public sealed class BatLaunchDiagnosticsTests : IDisposable
         Assert.True(created);
         var output = await RunBatAndCaptureAsync(rewrite.BatPath);
         Assert.Contains("Profile%TEMP%\\FluxRoute", output.StdOut, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task CaptureFriendlyBat_ContinuesMultilineCommandWithoutEscapingTheSpace()
+    {
+        var profilePath = WriteProfile(
+            "@echo off",
+            "start \"title\" /min cmd /c echo FIRST ^",
+            "  SECOND");
+
+        var created = BatLaunchDiagnostics.TryCreateCaptureFriendlyBat(
+            profilePath, out var rewrite, Path.Combine(_root, "capture"));
+
+        Assert.True(created);
+        var rewritten = File.ReadAllText(rewrite.BatPath, Encoding.UTF8);
+        Assert.Contains("echo FIRST ^\r\n  SECOND", rewritten, StringComparison.Ordinal);
+        Assert.DoesNotContain("^ ^", rewritten, StringComparison.Ordinal);
+
+        var output = await RunBatAndCaptureAsync(rewrite.BatPath);
+        var normalizedOutput = System.Text.RegularExpressions.Regex.Replace(output.StdOut, @"\s+", " ");
+        Assert.Contains("FIRST SECOND", normalizedOutput, StringComparison.Ordinal);
     }
 
     [Fact]

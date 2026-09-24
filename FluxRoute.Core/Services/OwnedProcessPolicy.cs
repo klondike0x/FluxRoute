@@ -217,7 +217,9 @@ public static class OwnedProcessPolicy
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(engineDirectory);
         var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(engineDirectory));
-        var escaped = directory.Replace("'", "''");
+        var escaped = directory
+            .Replace("%", "%%", StringComparison.Ordinal)
+            .Replace("'", "''", StringComparison.Ordinal);
         var names = string.Join(',', EngineProcessNames);
 
         return $"Get-Process {names} -ErrorAction SilentlyContinue | "
@@ -233,7 +235,9 @@ public static class OwnedProcessPolicy
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(engineDirectory);
         var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(engineDirectory));
-        var escaped = directory.Replace("'", "''");
+        var escaped = directory
+            .Replace("%", "%%", StringComparison.Ordinal)
+            .Replace("'", "''", StringComparison.Ordinal);
         var names = string.Join(',', EngineProcessNames);
 
         return $"if (Get-Process {names} -ErrorAction SilentlyContinue | "
