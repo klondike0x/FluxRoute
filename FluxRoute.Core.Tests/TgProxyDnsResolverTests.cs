@@ -35,39 +35,74 @@ public sealed class TgProxyDnsResolverTests
     }
 
     [Fact]
-    public async Task ResolveIpv4Async_SystemWinnerDoesNotPutHealthyDohIntoCooldown()
+    public async Task ResolveIpv4Async_SystemWinnerIsNotCachedAndDohCanReplaceIt()
+    {
+        var dohStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDoh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var systemCalls = 0;
+        using var resolver = new TgWsProxyDnsResolver(
+            dohHandler: new StubHandler(async (_, token) =>
+            {
+                dohStarted.TrySetResult();
+                await releaseDoh.Task.WaitAsync(token);
+                return JsonResponse("203.0.113.71");
+            }),
+            systemResolver: async (_, token) =>
+            {
+                if (Interlocked.Increment(ref systemCalls) == 1)
+                    return [IPAddress.Parse("198.51.100.71")];
+
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                return [];
+            });
+
+        Assert.Equal("198.51.100.71", await resolver.ResolveIpv4Async("kws2.web.telegram.org", CancellationToken.None));
+        await dohStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        releaseDoh.TrySetResult();
+
+        // Wait for the detached DoH continuation to publish its validated answer in the cache.
+        var deadline = DateTime.UtcNow.AddSeconds(3);
+        string? answer = null;
+        while (DateTime.UtcNow < deadline && answer != "203.0.113.71")
+        {
+            await Task.Delay(20);
+            answer = await resolver.ResolveIpv4Async("kws2.web.telegram.org", CancellationToken.None);
+        }
+
+        Assert.Equal("203.0.113.71", answer);
+        Assert.Equal(1, systemCalls);
+    }
+
+    [Fact]
+    public async Task ResolveIpv4Async_SystemWinnerDoesNotCancelDohOrPutItIntoCooldown()
     {
         var dohCalls = 0;
-        var firstDohCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstDohStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var secondDohStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDoh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var resolver = new TgWsProxyDnsResolver(
             dohHandler: new StubHandler(async (_, token) =>
             {
                 var call = Interlocked.Increment(ref dohCalls);
-                if (call == 2)
+                if (call == 1)
+                    firstDohStarted.TrySetResult();
+                else if (call == 2)
                     secondDohStarted.TrySetResult();
 
-                try
-                {
-                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
-                }
-                catch (OperationCanceledException)
-                {
-                    if (call == 1)
-                        firstDohCancelled.TrySetResult();
-                    throw;
-                }
+                await releaseDoh.Task.WaitAsync(token);
 
                 return JsonResponse("203.0.113.98");
             }),
             systemResolver: (_, _) => Task.FromResult(new[] { IPAddress.Parse("198.51.100.98") }));
 
         Assert.Equal("198.51.100.98", await resolver.ResolveIpv4Async("first.example", CancellationToken.None));
-        await firstDohCancelled.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await firstDohStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
         Assert.Equal("198.51.100.98", await resolver.ResolveIpv4Async("second.example", CancellationToken.None));
         await secondDohStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
         Assert.Equal(2, dohCalls);
+
+        releaseDoh.TrySetResult();
     }
 
     [Fact]

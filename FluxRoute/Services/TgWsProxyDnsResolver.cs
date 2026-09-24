@@ -1,5 +1,6 @@
 using System.IO;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
@@ -72,10 +73,18 @@ internal sealed class TgWsProxyDnsResolver : IDisposable
         // первый непустой ответ. Раньше DoH шёл первым (два эндпоинта по 6 секунд), и на холодном
         // старте после включения ПК первое подключение Telegram ждало до 12 секунд только на DNS,
         // а после этого ещё и лестницу маршрутов.
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var pending = new List<Task<string?>> { ResolveViaSystemAsync(host, linked.Token) };
+        using var systemCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        CancellationTokenSource? dohCancellation = null;
+        Task<string?>? dohTask = null;
+        bool dohCacheContinuationOwnsCancellation = false;
+        var systemTask = ResolveViaSystemAsync(host, systemCancellation.Token);
+        var pending = new List<Task<string?>> { systemTask };
         if (Environment.TickCount64 >= Volatile.Read(ref _dohDownUntil))
-            pending.Add(ResolveViaDohAsync(host, linked.Token, cancellationToken));
+        {
+            dohCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            dohTask = ResolveViaDohAsync(host, dohCancellation.Token, cancellationToken);
+            pending.Add(dohTask);
+        }
 
         try
         {
@@ -87,10 +96,36 @@ internal sealed class TgWsProxyDnsResolver : IDisposable
                 string? ip = await finished.ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(ip))
                 {
-                    // Отмена вызывающей стороной важнее найденного адреса: прокси останавливается.
                     cancellationToken.ThrowIfCancellationRequested();
-                    _cache[host] = (ip, Environment.TickCount64 + 300_000);
-                    linked.Cancel();
+
+                    if (ReferenceEquals(finished, dohTask))
+                    {
+                        // Ответ DoH независим от ISP DNS и пригоден для кэширования.
+                        _cache[host] = (ip, Environment.TickCount64 + 300_000);
+                        return ip;
+                    }
+
+                    // Системный ответ может быть подменён провайдером. Возвращаем его для быстрого
+                    // fallback, но не кэшируем и не отменяем независимый DoH: когда тот завершится,
+                    // его проверенный ответ обновит кэш для следующих запросов.
+                    if (dohTask is not null && dohCancellation is not null)
+                    {
+                        if (dohTask.IsCompleted)
+                        {
+                            string? dohIp = await dohTask.ConfigureAwait(false);
+                            if (!string.IsNullOrWhiteSpace(dohIp))
+                            {
+                                _cache[host] = (dohIp, Environment.TickCount64 + 300_000);
+                                return dohIp;
+                            }
+                        }
+                        else
+                        {
+                            dohCacheContinuationOwnsCancellation = true;
+                            _ = CacheDohAnswerAsync(host, dohTask, dohCancellation);
+                        }
+                    }
+
                     return ip;
                 }
             }
@@ -101,12 +136,42 @@ internal sealed class TgWsProxyDnsResolver : IDisposable
         }
         finally
         {
-            // Останавливаем проигравшую ветку, чтобы она не держала сокет после ответа.
-            try { linked.Cancel(); } catch (ObjectDisposedException) { }
+            try { systemCancellation.Cancel(); } catch (ObjectDisposedException) { }
+            if (!dohCacheContinuationOwnsCancellation && dohCancellation is not null)
+            {
+                try { dohCancellation.Cancel(); } catch (ObjectDisposedException) { }
+                dohCancellation.Dispose();
+            }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
         return null;
+    }
+
+    private async Task CacheDohAnswerAsync(
+        string host,
+        Task<string?> dohTask,
+        CancellationTokenSource dohCancellation)
+    {
+        try
+        {
+            string? ip = await dohTask.ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(ip))
+                _cache[host] = (ip, Environment.TickCount64 + 300_000);
+        }
+        catch (OperationCanceledException)
+        {
+            // The caller canceled while the background DoH query was in flight.
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // The original caller already received a provisional system-DNS answer.
+            Debug.WriteLine($"Фоновый DoH не обновил DNS-кэш для {host}: {ex.Message}");
+        }
+        finally
+        {
+            dohCancellation.Dispose();
+        }
     }
 
     private async Task<string?> ResolveViaSystemAsync(string host, CancellationToken cancellationToken)
