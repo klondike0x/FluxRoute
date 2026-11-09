@@ -1,0 +1,69 @@
+FluxRoute - GUI for managing zapret-discord-youtube profiles
+Copyright (C) 2026 klondike0x (https://github.com/klondike0x)
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+==================================================
+Third-Party Components:
+==================================================
+
+1. WinDivert (https://github.com/basil00/WinDivert)
+   Copyright (C) basil00
+   Dual-licensed under GNU Lesser General Public License v3.0 OR GNU General Public License v2.0
+   (https://github.com/basil00/WinDivert#license)
+
+2. zapret (https://github.com/bol-van/zapret)
+   Copyright (C) bol-van
+   Licensed under MIT License
+   (https://github.com/bol-van/zapret/blob/master/docs/LICENSE.txt)
+
+3. zapret-discord-youtube (https://github.com/Flowseal/zapret-discord-youtube)
+   Copyright (C) Flowseal
+   Licensed under MIT License
+
+4. tg-ws-proxy (https://github.com/Flowseal/tg-ws-proxy)
+   Copyright (C) Flowseal
+   Licensed under MIT License
+
+==================================================
+Contributed Modules (Retained Copyright by Contributors):
+==================================================
+
+The following modules were contributed via pull request #19
+("ai интеграция") by mx57 (git identity: Ouroboros),
+merged on 18 May 2026 (commit 3b3ada1).
+Copyright (C) 2026 mx57.
+Licensed to FluxRoute under GNU General Public License v3.0-or-later
+per GitHub's Terms of Service (Section D.6).
+The contributor retains copyright in their own code.
+
+FluxRoute.AI/ — AI strategy engine, including:
+  - FluxRoute.AI/Services/AiOrchestratorService.cs
+  - FluxRoute.AI/Services/BanditSelector.cs (Thompson sampling)
+  - FluxRoute.AI/Services/StrategyEvolver.cs (genetic evolution)
+  - FluxRoute.AI/Services/NetworkFingerprintProvider.cs
+  - FluxRoute.AI/Math/WilsonScore.cs
+  - FluxRoute.AI/Services/StrategyGenomeValidator.cs
+  - and other files under FluxRoute.AI/
+Integration changes in FluxRoute/ViewModels and FluxRoute/Views
+(wiring of the AI module into the application orchestrator)
+are modifications of pre-existing klondike0x code.
+
+==================================================
+GitHub Actions Workflows:
+==================================================
+
+The .github/workflows directory contains configuration files
+used for automated builds and releases.
+Licensed under GNU General Public License v3.0-or-later, as part of this program.
