@@ -238,8 +238,8 @@ public sealed class GpgSignatureVerifier : ISignatureVerifier
             return UpdateSignaturePolicy.Decide(verificationPossible: false, signatureVerified: false, details: null);
         }
 
-        var keyringDirectory = Path.Combine(Path.GetTempPath(), "FluxRoute", "gnupg", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(keyringDirectory);
+        // Длинный путь к сокету gpg-agent в MSYS срывает даже импорт открытого ключа.
+        var keyringDirectory = Directory.CreateTempSubdirectory("fr-gpg-").FullName;
 
         // ═══ Ревью 4: gpg из Git for Windows (MSYS) не понимает пути вида C:\… — их нужно
         // переводить в /c/…. Иначе проверка подписи всегда падала бы, а с fail-closed это

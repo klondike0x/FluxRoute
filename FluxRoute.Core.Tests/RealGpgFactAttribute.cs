@@ -39,8 +39,7 @@ public sealed class RealGpgFactAttribute : FactAttribute
         if (gpgPath is null)
             return "gpg.exe не найден: реальная проверка подписи пропущена (в CI задайте " + RequireEnvironmentVariable + "=1).";
 
-        var directory = Path.Combine(Path.GetTempPath(), "FluxRouteGpgProbe", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(directory);
+        var directory = Directory.CreateTempSubdirectory("fr-gpg-").FullName;
 
         try
         {

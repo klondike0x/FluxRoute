@@ -457,8 +457,8 @@ public sealed class UpdateSignaturePolicyTests
         Assert.NotNull(gpgPath);
         var enforcing = Environment.GetEnvironmentVariable(RealGpgFactAttribute.RequireEnvironmentVariable) == "1";
 
-        var directory = Path.Combine(Path.GetTempPath(), "FluxRouteGpgReal", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(directory);
+        // У MSYS в Git for Windows ограничена длина пути к сокету S.gpg-agent.extra.
+        var directory = Directory.CreateTempSubdirectory("fr-gpg-").FullName;
         var home = Path.Combine(directory, "gnupg");
         Directory.CreateDirectory(home);
 
