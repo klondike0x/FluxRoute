@@ -8,6 +8,70 @@ namespace FluxRoute.Core.Tests;
 public sealed class TgWsProxyServerFallbackTests
 {
     [Fact]
+    public async Task BridgeWebSocketAsync_UpstreamClosesBeforeFirstClientByte_FailsRoute()
+    {
+        using var local = new WaitingClientStream();
+        var failure = await Assert.ThrowsAnyAsync<IOException>(() =>
+            RunWebSocketBridgeAsync(local, _ => Task.FromResult<byte[]?>(null)));
+        Assert.Contains("до первого ответа", failure.Message);
+    }
+
+    [Fact]
+    public async Task BridgeWebSocketAsync_EmptyFrameThenClose_DoesNotConfirmRoute()
+    {
+        using var local = new WaitingClientStream();
+        var frames = new Queue<byte[]?>([Array.Empty<byte>(), null]);
+        await Assert.ThrowsAnyAsync<IOException>(() =>
+            RunWebSocketBridgeAsync(local, _ => Task.FromResult(frames.Dequeue())));
+    }
+
+    [Fact]
+    public async Task BridgeWebSocketAsync_ClientClosesBeforeReply_DoesNotPromoteOrPenalizeRoute()
+    {
+        using var local = new MemoryStream(new byte[] { 1 });
+        bool relayed = await RunWebSocketBridgeAsync(local, async ct =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return null;
+        });
+        Assert.False(relayed);
+    }
+
+    [Fact]
+    public async Task BridgeWebSocketAsync_ReplyThenClose_ConfirmsRoute()
+    {
+        using var local = new WaitingClientStream();
+        var frames = new Queue<byte[]?>([new byte[16], null]);
+        Assert.True(await RunWebSocketBridgeAsync(local, _ => Task.FromResult(frames.Dequeue())));
+        Assert.Equal(16L, local.Length);
+    }
+
+    private static async Task<bool> RunWebSocketBridgeAsync(Stream local,
+        Func<CancellationToken, Task<byte[]?>> receive)
+    {
+        byte[] handshake = TgWsProxyProtocol.CreateRelayHandshake(
+            TgWsProxyProtocol.IntermediateTag, wireDataCenter: 2);
+        using var crypto = TgWsProxyProtocol.CreateCrypto(
+            RandomNumberGenerator.GetBytes(TgWsProxyProtocol.KeyMaterialSize),
+            RandomNumberGenerator.GetBytes(16), handshake);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        bool relayed = await TgWsProxyServer.BridgeWebSocketAsync(local, receive,
+            (_, _) => Task.CompletedTask, crypto, handshake, TgWsProxyProtocol.IntermediateTransport,
+            new TgWsProxyOptions(), timeout.Token);
+        timeout.Token.ThrowIfCancellationRequested();
+        return relayed;
+    }
+
+    private sealed class WaitingClientStream : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+    }
+
+    [Fact]
     public async Task BridgeTcpAsync_FailsWhenUpstreamAcceptsButNeverRelaysTelegramResponse()
     {
         using var localListener = new TcpListener(IPAddress.Loopback, 0);

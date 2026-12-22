@@ -300,9 +300,10 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                         await ws.SendBinaryAsync(relayHandshake, serverToken);
                         WriteLog($"#{id}: WebSocket {candidate.Host} подключён через {candidateTarget}");
                         bridgeStarted = true;
-                        await BridgeWebSocketAsync(local, ws, crypto, relayHandshake,
+                        bool relayed = await BridgeWebSocketAsync(local, ws.ReceiveDataAsync, ws.SendBatchAsync, crypto, relayHandshake,
                             info.TransportWord, options, serverToken);
-                        MarkRouteSuccess(info.DataCenter, info.IsMedia, candidate.RouteKey, epoch);
+                        if (relayed)
+                            MarkRouteSuccess(info.DataCenter, info.IsMedia, candidate.RouteKey, epoch);
                         return;
                     }
                     catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
@@ -388,7 +389,9 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         }
     }
 
-    private static async Task BridgeWebSocketAsync(NetworkStream local, TgWsSocket ws,
+    internal static async Task<bool> BridgeWebSocketAsync(Stream local,
+        Func<CancellationToken, Task<byte[]?>> receiveDataAsync,
+        Func<IReadOnlyList<byte[]>, CancellationToken, Task> sendBatchAsync,
         TgWsProxyProtocol.CryptoBridge crypto, byte[] relayHandshake,
         uint transport, TgWsProxyOptions options, CancellationToken serverToken)
     {
@@ -398,15 +401,6 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         long firstClientByteAt = 0;
         int upstreamResponded = 0;
         var noRelay = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        async Task SendPacketsAsync(IReadOnlyList<byte[]> packets)
-        {
-            if (packets.Count == 0) return;
-            if (packets.Count == 1)
-                await ws.SendBinaryAsync(packets[0], ct);
-            else
-                await ws.SendBatchAsync(packets, ct);
-        }
 
         async Task ClientToUpstream()
         {
@@ -418,21 +412,20 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                     int read = await local.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
                     if (read == 0)
                     {
-                        await SendPacketsAsync(splitter.Flush());
+                        await sendBatchAsync(splitter.Flush(), ct);
                         break;
                     }
 
                     Interlocked.CompareExchange(ref firstClientByteAt, Environment.TickCount64, 0);
                     byte[] plain = crypto.ClientDecrypt.Transform(buffer.AsSpan(0, read));
                     byte[] encrypted = crypto.UpstreamEncrypt.Transform(plain);
-                    await SendPacketsAsync(splitter.Push(encrypted));
+                    await sendBatchAsync(splitter.Push(encrypted), ct);
                 }
             }
             catch (OperationCanceledException) { }
             finally
             {
                 ArrayPool<byte>.Shared.Return(buffer);
-                linked.Cancel();
             }
         }
 
@@ -442,8 +435,9 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
             {
                 while (true)
                 {
-                    byte[]? packet = await ws.ReceiveDataAsync(ct);
+                    byte[]? packet = await receiveDataAsync(ct);
                     if (packet is null) break;
+                    if (packet.Length == 0) continue;
                     Interlocked.Exchange(ref upstreamResponded, 1);
                     byte[] plain = crypto.UpstreamDecrypt.Transform(packet);
                     byte[] encrypted = crypto.ClientEncrypt.Transform(plain);
@@ -451,7 +445,6 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                 }
             }
             catch (OperationCanceledException) { }
-            finally { linked.Cancel(); }
         }
 
         async Task MonitorFirstResponse()
@@ -466,7 +459,6 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                         && Environment.TickCount64 - firstByte >= 10_000)
                     {
                         noRelay.TrySetResult(true);
-                        linked.Cancel();
                         return;
                     }
                 }
@@ -477,6 +469,8 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         Task clientTask = ClientToUpstream();
         Task upstreamTask = UpstreamToClient();
         Task monitorTask = MonitorFirstResponse();
+        // Отменяем второе направление только после фиксации причины завершения:
+        // иначе отменённое чтение могло завершиться раньше инициатора закрытия.
         Task first = await Task.WhenAny(clientTask, upstreamTask, noRelay.Task);
         bool noRelayTriggered = first == noRelay.Task;
 
@@ -488,17 +482,17 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         try { await Task.WhenAll(clientTask, upstreamTask, monitorTask); }
         catch (Exception ex) { bridgeException = ex; }
 
+        if (serverToken.IsCancellationRequested) return false;
         if (noRelayTriggered)
             throw new UpstreamDidNotRelayException("Telegram не ответил через этот WebSocket-маршрут за 10 секунд");
 
-        if (first == upstreamTask && Volatile.Read(ref upstreamResponded) == 0
-            && Volatile.Read(ref firstClientByteAt) != 0)
-        {
-            if (serverToken.IsCancellationRequested) return;
-            if (bridgeException is not null)
-                throw new UpstreamDidNotRelayException(bridgeException.Message);
-            throw new UpstreamDidNotRelayException("WebSocket закрылся до первого ответа Telegram");
-        }
+        if (Volatile.Read(ref upstreamResponded) != 0) return true;
+
+        // #104, #106: закрытие клиентом ничего не говорит о маршруте. Закрытие со стороны
+        // WS до ответа — отказ, даже если клиент ещё не успел отправить первый пакет.
+        if (first == clientTask) return false;
+        throw new UpstreamDidNotRelayException(bridgeException?.Message
+            ?? "WebSocket закрылся до первого ответа Telegram");
     }
     internal static async Task<bool> BridgeTcpAsync(NetworkStream local, TcpClient upstream,
         byte[] relayHandshake, TgWsProxyProtocol.CryptoBridge crypto,
