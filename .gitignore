@@ -20,6 +20,8 @@ FluxRoute/engine/
 mono_crash.*
 
 # Build results
+/_release-*/
+/*.bundle
 [Dd]ebug/
 [Dd]ebugPublic/
 [Rr]elease/
