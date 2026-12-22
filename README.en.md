@@ -31,7 +31,7 @@
 
 </div>
 
-> Current version: **1.7.2** (stability release: fixes #90, #99, #100, #101, #102, #103, #104, #105).
+> In development: **[1.7.2](changelog/1.7.2.md)** — startup, protection, DoH and TG WS Proxy fixes for issues #90, #99–106 and #108.
 
 ---
 
