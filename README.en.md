@@ -129,7 +129,7 @@ Launch, update, and switch profiles from a single window — no manual BAT-file 
 | 🔐 **Immutable Releases** | The workflow refuses to publish a release with an existing tag |
 | 🧾 **Build provenance** | GitHub attestation links artifacts to the workflow and commit |
 | 🔄 **Atomic updates** | Staging → backup → rollback on errors (no broken installations) |
-| 👮 **Privilege handling** | UAC prompt when network protection needs elevation + clear error messages |
+| 👮 **Privilege handling** | Native Windows UAC prompt on launch + elevated autostart through Task Scheduler |
 
 ### 🔧 Diagnostics
 
@@ -183,15 +183,15 @@ FluxRoute is a GUI with a full-featured AI subsystem focused on automatic strate
 
 Full documentation: [📚 open documentation](docs/index.md).
 - **Windows 10/11 x64**
-- **Administrator privileges** may be required for `winws.exe` and WinDivert; the GUI itself can start without elevation
+- **Administrator privileges** are required to run FluxRoute (native Windows UAC prompt)
 
-> **Fast path for most users:** download the latest official release, install or extract it to a writable folder, and run FluxRoute.exe. If network protection needs elevation, the app will request UAC. Then complete Onboarding and choose the services to check.
+> **Fast path for most users:** download the latest official release, install or extract it to a writable folder, and run FluxRoute.exe. Windows will ask for UAC confirmation before the app starts. Then complete Onboarding and choose the services to check.
 
 ### Installation
 
 1. Download the latest release: [**Releases**](https://github.com/klondike0x/FluxRoute/releases)
 2. For the portable version, extract the ZIP to any folder (e.g., `C:\FluxRoute\`) or run the installer.
-3. Run `FluxRoute.exe` normally. If WinDivert or `winws.exe` needs elevation, approve the UAC prompt.
+3. Run `FluxRoute.exe` and approve the UAC prompt. The app will not start without administrator privileges; its icons show the shield.
 4. If `engine/` is missing, wait for the automatic Flowseal download and restart FluxRoute. An internet connection is required.
 5. In OnBoard, choose what to check: YouTube, Discord, or both services.
 6. Click **“Configure and continue”** to scan strategies, or **“Continue without checking”** to open the app without the initial scan.
@@ -359,7 +359,7 @@ See [docs/mods.en.md](docs/mods.en.md) for the complete guide to `manifest.json`
 > 3. Run **Scan all profiles** on the **Orchestrator** tab
 > 4. Run extended diagnostics
 >
-> If the error involves `winws.exe` or WinDivert, approve the UAC prompt.
+> If you decline the UAC prompt, the app closes and protection does not start. Administrator privileges are always required.
 
 ### ❌ Profile does not work (0% score)
 
@@ -383,8 +383,8 @@ taskkill /PID <number> /F
 ## ⚠️ Known Limitations
 
 - If a previous FluxRoute session was interrupted while applying DoH, the app tries to restore the previous DNS settings on the next start. A failed restore no longer blocks startup (issues #90, #105), but fixing DNS may still require running the app as administrator.
-- Starting network protection through `winws.exe` and WinDivert may require administrator privileges. The GUI itself can run without elevation.
-- Elevation on autostart is only possible through Task Scheduler: FluxRoute creates a highest-privileges task and does not show a UAC prompt at logon (issue #103).
+- FluxRoute always runs as administrator: a normal launch triggers Windows UAC. There is no in-app privilege dialog or unelevated mode.
+- Elevation on autostart is only possible through Task Scheduler: FluxRoute creates a highest-privileges task and does not show a UAC prompt at logon (issue #103). If the task cannot be created, the regular autostart entry remains, and Windows will ask for UAC at logon.
 - App updates are verified against the release manifest `SHA256SUMS.txt` (plus its GPG signature when `gpg` is available); engine updates use a trusted version list (`installer/flowseal-pin.json`) — versions outside the list are refused, and the TOFU mode requires an explicit setting. See [docs/updates.md](docs/updates.md).
 - Diagnostic bundles may contain settings, logs, and system information. Review the archive and remove sensitive data before sharing it with developers.
 - Mods can run `.bat`, `.exe`, `.ps1`, and `.py` files with the current user's privileges. Install mods only from trusted sources.

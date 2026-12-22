@@ -764,8 +764,7 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
             TgProxy = tgProxySettings ?? new TgProxySettings { AutoStartOnAppLaunch = false, Secret = string.Empty },
             TaskSchedulerAutoStart = false,
             AutoStartEnabled = false,
-            AutoLaunchProfile = false,
-            RememberAdminChoice = false
+            AutoLaunchProfile = false
         });
 
         var registry = new AiStrategyRegistry(Path.Combine(_root, "ai-registry.json"));

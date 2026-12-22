@@ -81,10 +81,6 @@ public sealed class AppSettings
     // ═══ v1.7.0: UI-Redesign — онбординг ═══
     public bool FirstRunComplete { get; set; } = false;
 
-    // ═══ v1.7.0: UI-Redesign — запоминание выбора прав админа ═══
-    public bool RememberAdminChoice { get; set; } = false;
-    public bool AdminChoiceContinueWithout { get; set; } = true;
-
     // ═══ Ревью 3: режим доверия к обновлениям движка ═══
     /// <summary>
     /// Разрешать установку версий движка вне доверенного списка (хеш первой загрузки становится

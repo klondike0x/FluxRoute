@@ -11,11 +11,11 @@ namespace FluxRoute.Core.Tests;
 public sealed class AutostartLoadingTests
 {
     [Theory]
-    [InlineData(true, true, true, 75)]
-    [InlineData(true, false, true, 75)]
-    [InlineData(false, false, false, 0)]
+    [InlineData(true, true, 75)]
+    [InlineData(true, false, 75)]
+    [InlineData(false, false, 0)]
     public void Load_CreatesOnlyMissingOrInsufficientTask_WithSavedOptions(
-        bool exists, bool elevated, bool rememberElevation, int delay)
+        bool exists, bool elevated, int delay)
     {
         var root = Directory.CreateTempSubdirectory("fluxroute-autostart-");
         MainViewModel? vm = null;
@@ -29,8 +29,6 @@ public sealed class AutostartLoadingTests
                 AutoStartEnabled = false,
                 AutoLaunchProfile = false,
                 TaskSchedulerAutoStart = true,
-                RememberAdminChoice = rememberElevation,
-                AdminChoiceContinueWithout = !rememberElevation,
                 HighPriorityStartupEnabled = true,
                 DelayedAutoStartSeconds = delay,
                 TgProxy = new TgProxySettings { AutoStartOnAppLaunch = false }

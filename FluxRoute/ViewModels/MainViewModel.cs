@@ -1291,11 +1291,15 @@ public partial class MainViewModel : ObservableObject
     private bool _suppressProfileWarning;
 
     // ── Системные ──
+    // Устаревшая ветка Run: в 1.7.2 FluxRoute всегда работает с правами администратора, поэтому
+    // автозапуск из реестра не используется. Поле нужно только для миграции старых настроек:
+    // при старте запись Run заменяется задачей Планировщика, после чего значение сбрасывается.
     [ObservableProperty] private bool autoStartEnabled = false;
     partial void OnAutoStartEnabledChanged(bool value)
     {
         if (!_settingsLoaded) return;
-        AutoStartService.SetEnabled(value);
+        if (!value)
+            AutoStartService.SetEnabled(false);
         SaveSettings();
         ApplyAutostartPlan(allowCreateTask: false);
     }
@@ -1311,28 +1315,6 @@ public partial class MainViewModel : ObservableObject
     // ═══ v1.6.0: Крестик сворачивает в трей ═══
     [ObservableProperty] private bool closeToTray = true;
     partial void OnCloseToTrayChanged(bool value) => SaveSettings();
-
-    // Сохранённый выбор режима работы без прав администратора.
-    [ObservableProperty] private bool rememberAdminChoice;
-    partial void OnRememberAdminChoiceChanged(bool value)
-    {
-        if (value)
-            _adminChoiceContinueWithout = !IsRunningAsAdmin();
-        SaveSettings();
-        // При запомненном «работать с правами» автозапуск переводим в Планировщик (issue #103):
-        // иначе на каждый вход в систему вылезал запрос UAC.
-        // ═══ Ревью 4: задачу создаём сразу (пользователь только что выбрал режим «с правами»),
-        // иначе запись в Run оставалась и на следующем входе снова спрашивался UAC. ═══
-        ApplyAutostartPlan(allowCreateTask: RememberAdminChoice && !_adminChoiceContinueWithout);
-    }
-    private bool _adminChoiceContinueWithout = true;
-
-    private static bool IsRunningAsAdmin()
-    {
-        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
-        var principal = new System.Security.Principal.WindowsPrincipal(identity);
-        return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
-    }
 
     // ═══ Ревью 3: режим доверия к обновлениям движка (без UI-тумблера: значение переносится
     // через настройки и описано в docs/updates.md). ═══
@@ -1379,6 +1361,21 @@ public partial class MainViewModel : ObservableObject
             else
             {
                 _taskScheduler.RemoveTask();
+                // Автозапуск выключен пользователем: запись в ветке Run тоже убираем, иначе
+                // с обязательным UAC она давала бы запрос прав при следующем входе в систему.
+                AutoStartService.SetEnabled(false);
+                if (AutoStartEnabled)
+                {
+                    _applyingAutostartPlan = true;
+                    try
+                    {
+                        AutoStartEnabled = false;
+                    }
+                    finally
+                    {
+                        _applyingAutostartPlan = false;
+                    }
+                }
                 AddToRecentLogs("🗑 Задача автозапуска удалена");
             }
         }
@@ -1391,8 +1388,8 @@ public partial class MainViewModel : ObservableObject
     private bool _applyingAutostartPlan;
 
     /// <summary>
-    /// Сообщает в журнал о проблеме старта, которую раньше показывали модальным окном:
-    /// запуск без прав из автозапуска (issue #103) или сбой восстановления DoH (issue #90, #105).
+    /// Сообщает в журнал о проблеме старта, которую не показываем отдельным модальным окном:
+    /// сбой настройки автозапуска или восстановления DoH (issue #90, #105).
     /// </summary>
     public void ReportStartupNotice(string message, string recentLogMessage)
     {
@@ -1401,10 +1398,10 @@ public partial class MainViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Приводит настройки автозапуска к состоянию, в котором вход в систему проходит без UAC:
-    /// при запрошенных правах автозапуск переводится в задачу Планировщика с высшими правами,
-    /// а дублирующая запись в ветке Run удаляется (она не умеет elevated-старт и даёт второй
-    /// экземпляр — два значка в трее).
+    /// Приводит настройки автозапуска к состоянию, в котором вход в систему проходит без UAC.
+    /// FluxRoute 1.7.2 всегда запускается с правами администратора, поэтому автозапуск возможен
+    /// только через задачу Планировщика с высшими правами. Устаревшая запись в ветке Run
+    /// заменяется этой задачей и удаляется, если задача успешно создана или уже существует.
     /// </summary>
     /// <param name="allowCreateTask">
     /// true — нормализация при старте приложения (можно включить автозапуск через Планировщик);
@@ -1418,24 +1415,22 @@ public partial class MainViewModel : ObservableObject
         _applyingAutostartPlan = true;
         try
         {
-            var wantsElevation = RememberAdminChoice && !_adminChoiceContinueWithout;
             var taskState = _taskScheduler.GetState();
             var plan = AdminStartupPolicy.BuildAutostartPlan(
                 registryEnabled: AutoStartEnabled,
                 taskEnabled: TaskSchedulerAutoStart,
                 taskRunsElevated: taskState.RunsWithHighestPrivileges,
-                wantsElevation: wantsElevation,
                 allowCreateTask: allowCreateTask);
 
-            // Если задан автозапуск через Планировщик, восстановим отсутствующую задачу
-            // даже без запомненного выбора прав, но не перезапишем исправную при каждом старте.
+            // Если задан автозапуск через Планировщик, восстановим отсутствующую задачу,
+            // но не перезапишем исправную при каждом старте.
             var restoreMissingTask = allowCreateTask && TaskSchedulerAutoStart && !taskState.Exists;
             if (plan.IsEmpty && !restoreMissingTask)
                 return;
 
             // ═══ Порядок важен: сначала создаём/чиним задачу Планировщика и только при успехе
-            // убираем запись из ветки Run. Иначе при отсутствии прав (создание задачи с высшими
-            // правами требует повышения) пользователь остался бы вообще без автозапуска.
+            // убираем запись из ветки Run. Иначе при сбое Планировщика пользователь остался бы
+            // вообще без автозапуска (старая запись Run в этом случае сработает с запросом UAC).
             if (plan.CreateOrFixScheduledTask || restoreMissingTask)
             {
                 var exePath = Core.Helpers.AppPathResolver.ExecutablePath;
@@ -1445,22 +1440,21 @@ public partial class MainViewModel : ObservableObject
                 var createResult = _taskScheduler.CreateTask(exePath, HighPriorityStartupEnabled, DelayedAutoStartSeconds);
                 if (!createResult.Succeeded)
                 {
-                    // Задачу создать не удалось (обычно нет прав) — запись в ветке Run оставляем,
+                    // Задачу создать не удалось — запись в ветке Run оставляем как резервный вариант,
                     // иначе пользователь остался бы вовсе без автозапуска.
                     Logs.Add($"❌ Не удалось настроить автозапуск с правами: {createResult.Error}");
                     AddToRecentLogs("⚠️ Автозапуск с правами не настроен");
 
-                    // ═══ Ревью 5: не оставляем ситуацию «пользователь выбрал права, а на входе
-                    // снова UAC». Сообщаем, что останется обычный автозапуск, и как это исправить. ═══
                     ReportStartupNotice(
                         "Автозапуск с правами администратора не настроен: не удалось создать задачу Планировщика "
-                        + "(нужны права администратора). При входе в систему FluxRoute запустится без прав — "
-                        + "включите «Использовать планировщик для автозапуска» или запустите приложение один раз "
-                        + "от имени администратора.",
-                        "⚠️ Автозапуск с правами не настроен — нужны права администратора");
+                        + $"({createResult.Error}). При входе в систему Windows запросит подтверждение UAC; "
+                        + "попробуйте включить «Использовать планировщик для автозапуска» ещё раз.",
+                        "⚠️ Автозапуск с правами не настроен");
                     return;
                 }
 
+                // RegisterTaskDefinition создаёт задачу с RunLevel.Highest (см. Win32TaskSchedulerBackend).
+                taskState = new AutostartTaskState(Exists: true, RunsWithHighestPrivileges: true);
                 Logs.Add("🛡 Автозапуск настроен через Планировщик задач — вход в систему без запроса прав.");
                 AddToRecentLogs("🛡 Автозапуск с правами администратора настроен");
             }
@@ -1472,10 +1466,10 @@ public partial class MainViewModel : ObservableObject
                 _suppressTaskSchedulerChanged = false;
             }
 
-            if (plan.RemoveRegistryEntry && _taskScheduler.GetState().Exists)
+            if (plan.RemoveRegistryEntry && taskState.Exists && taskState.RunsWithHighestPrivileges)
             {
                 AutoStartEnabled = false;
-                Logs.Add("🧹 Автозапуск из ветки Run отключён: запись не умеет запускать приложение с правами.");
+                Logs.Add("🧹 Автозапуск из ветки Run отключён: при обязательном UAC он давал бы лишний запрос при входе.");
             }
 
             SaveSettings();
@@ -1926,8 +1920,6 @@ public partial class MainViewModel : ObservableObject
         SimpleMode = settings.SimpleMode;
         // ═══ v1.6.0: Крестик сворачивает в трей ═══
         CloseToTray = settings.CloseToTray;
-        RememberAdminChoice = settings.RememberAdminChoice;
-        _adminChoiceContinueWithout = settings.AdminChoiceContinueWithout;
         // ═══════════════════════════════════════
         GameFilterProtocol = settings.GameFilterProtocol;
         ShowProfileSwitchWarning = settings.ShowProfileSwitchWarning;
@@ -2028,8 +2020,6 @@ public partial class MainViewModel : ObservableObject
             SimpleMode = SimpleMode,
             // ═══ v1.6.0: Крестик сворачивает в трей ═══
             CloseToTray = CloseToTray,
-            RememberAdminChoice = RememberAdminChoice,
-            AdminChoiceContinueWithout = _adminChoiceContinueWithout,
             // ═══════════════════════════════════════
             GameFilterProtocol = GameFilterProtocol,
             ShowProfileSwitchWarning = ShowProfileSwitchWarning,

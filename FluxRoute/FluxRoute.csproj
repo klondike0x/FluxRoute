@@ -8,6 +8,8 @@
 		<UseWindowsForms>true</UseWindowsForms>
 		<Version>1.7.2</Version>
 		<ApplicationIcon>Resources\FluxRoute.ico</ApplicationIcon>
+		<!-- Требуем права администратора штатным манифестом: Windows показывает UAC и щиток на значке. -->
+		<ApplicationManifest>app.manifest</ApplicationManifest>
 	</PropertyGroup>
 
 	<ItemGroup>

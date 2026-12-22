@@ -3,61 +3,39 @@ using FluxRoute.Core.Services;
 namespace FluxRoute.Core.Tests;
 
 /// <summary>
-/// Issue #103: приложение запрашивало права администратора при каждом запуске, а автозапуск
-/// не мог подняться с правами. Здесь фиксируются решения о запросе прав и о приведении
-/// автозапуска к виду «без UAC».
+/// Версия 1.7.2: приложение всегда запускается с правами администратора (манифест
+/// requireAdministrator), собственного диалога прав и перезапуска через runas нет.
+/// Автозапуск при входе в систему должен оставаться только через Планировщик с Highest,
+/// а устаревшая запись Run заменяется задачей.
 /// </summary>
 public sealed class AdminStartupPolicyTests
 {
     [Theory]
-    // Процесс уже повышен — ничего не спрашиваем и не перезапускаем.
-    [InlineData(true, false, false, false, AdminStartupAction.Continue)]
-    [InlineData(true, true, true, false, AdminStartupAction.Continue)]
-    // Автозапуск при входе: UAC и модальный диалог недопустимы даже при запомненном «с правами».
-    [InlineData(false, true, true, false, AdminStartupAction.ContinueWithNotice)]
-    [InlineData(false, true, false, true, AdminStartupAction.ContinueWithNotice)]
-    // Ручной запуск с запомненным выбором «продолжать без прав» — молча продолжаем.
-    [InlineData(false, false, true, true, AdminStartupAction.Continue)]
-    // Ручной запуск с запомненным выбором «с правами» — перезапуск через runas (один запрос UAC).
-    [InlineData(false, false, true, false, AdminStartupAction.RelaunchElevated)]
-    // Выбор не запомнен — показываем диалог.
-    [InlineData(false, false, false, true, AdminStartupAction.PromptUser)]
-    public void Decide_ReturnsExpectedAction(
-        bool isElevated,
-        bool isAutostartLaunch,
-        bool rememberChoice,
-        bool continueWithoutAdmin,
-        AdminStartupAction expected)
-    {
-        var actual = AdminStartupPolicy.Decide(isElevated, isAutostartLaunch, rememberChoice, continueWithoutAdmin);
-
-        Assert.Equal(expected, actual);
-    }
-
-    [Fact]
-    public void BuildAutostartPlan_DoesNothing_WhenAutostartIsDisabled()
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BuildAutostartPlan_DoesNothing_WhenAutostartIsDisabled(bool allowCreateTask)
     {
         var plan = AdminStartupPolicy.BuildAutostartPlan(
-            registryEnabled: false, taskEnabled: false, taskRunsElevated: false, wantsElevation: true);
+            registryEnabled: false, taskEnabled: false, taskRunsElevated: false, allowCreateTask);
 
         Assert.True(plan.IsEmpty);
         Assert.Equal(AutostartPlan.None, plan);
     }
 
     [Fact]
-    public void BuildAutostartPlan_DoesNothing_WhenTaskAlreadyElevated()
+    public void BuildAutostartPlan_DoesNothing_WhenTaskIsAlreadyElevated()
     {
         var plan = AdminStartupPolicy.BuildAutostartPlan(
-            registryEnabled: false, taskEnabled: true, taskRunsElevated: true, wantsElevation: true);
+            registryEnabled: false, taskEnabled: true, taskRunsElevated: true);
 
         Assert.True(plan.IsEmpty);
     }
 
     [Fact]
-    public void BuildAutostartPlan_MovesAutostartToElevatedTask_WhenRightsAreRequired()
+    public void BuildAutostartPlan_MovesRegistryAutostartToElevatedTask_OnStartup()
     {
         var plan = AdminStartupPolicy.BuildAutostartPlan(
-            registryEnabled: true, taskEnabled: false, taskRunsElevated: false, wantsElevation: true);
+            registryEnabled: true, taskEnabled: false, taskRunsElevated: false, allowCreateTask: true);
 
         Assert.True(plan.CreateOrFixScheduledTask);
         Assert.True(plan.EnableScheduledTaskSetting);
@@ -65,20 +43,19 @@ public sealed class AdminStartupPolicyTests
     }
 
     [Fact]
-    public void BuildAutostartPlan_KeepsUserChoice_WhenTaskAutostartWasTurnedOffManually()
+    public void BuildAutostartPlan_KeepsAutostartDisabled_WhenUserTurnedSchedulerTaskOff()
     {
         var plan = AdminStartupPolicy.BuildAutostartPlan(
-            registryEnabled: true, taskEnabled: false, taskRunsElevated: false, wantsElevation: true,
-            allowCreateTask: false);
+            registryEnabled: true, taskEnabled: false, taskRunsElevated: false, allowCreateTask: false);
 
         Assert.True(plan.IsEmpty);
     }
 
     [Fact]
-    public void BuildAutostartPlan_RepairsTaskWithoutElevation_WhenRightsAreRequired()
+    public void BuildAutostartPlan_RepairsExistingTaskWithoutElevation()
     {
         var plan = AdminStartupPolicy.BuildAutostartPlan(
-            registryEnabled: false, taskEnabled: true, taskRunsElevated: false, wantsElevation: true);
+            registryEnabled: false, taskEnabled: true, taskRunsElevated: false);
 
         Assert.True(plan.CreateOrFixScheduledTask);
         Assert.False(plan.EnableScheduledTaskSetting);
@@ -89,7 +66,7 @@ public sealed class AdminStartupPolicyTests
     public void BuildAutostartPlan_RemovesRegistryEntry_WhenElevatedTaskAlreadyExists()
     {
         var plan = AdminStartupPolicy.BuildAutostartPlan(
-            registryEnabled: true, taskEnabled: true, taskRunsElevated: true, wantsElevation: true);
+            registryEnabled: true, taskEnabled: true, taskRunsElevated: true);
 
         Assert.True(plan.RemoveRegistryEntry);
         Assert.False(plan.CreateOrFixScheduledTask);
@@ -97,22 +74,13 @@ public sealed class AdminStartupPolicyTests
     }
 
     [Fact]
-    public void BuildAutostartPlan_RemovesRegistryDuplicate_WhenBothAutostartsAreEnabled()
+    public void BuildAutostartPlan_RemovesRegistryDuplicate_AndFixesTask_WhenBothAreEnabledWithoutElevation()
     {
         var plan = AdminStartupPolicy.BuildAutostartPlan(
-            registryEnabled: true, taskEnabled: true, taskRunsElevated: true, wantsElevation: false);
+            registryEnabled: true, taskEnabled: true, taskRunsElevated: false);
 
+        Assert.True(plan.CreateOrFixScheduledTask);
         Assert.True(plan.RemoveRegistryEntry);
-        Assert.False(plan.CreateOrFixScheduledTask);
         Assert.False(plan.EnableScheduledTaskSetting);
-    }
-
-    [Fact]
-    public void BuildAutostartPlan_KeepsRegistryOnly_WhenElevationIsNotRequired()
-    {
-        var plan = AdminStartupPolicy.BuildAutostartPlan(
-            registryEnabled: true, taskEnabled: false, taskRunsElevated: false, wantsElevation: false);
-
-        Assert.True(plan.IsEmpty);
     }
 }

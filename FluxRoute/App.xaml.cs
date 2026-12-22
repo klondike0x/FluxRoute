@@ -1,6 +1,5 @@
 using System.IO;
 using System.Net.Http;
-using System.Diagnostics;
 using System.Security.Principal;
 using System.Windows;
 using FluxRoute.AI.Services;
@@ -50,9 +49,6 @@ public partial class App : Application
     /// </summary>
     private SingleInstanceCoordinator? _singleInstance;
 
-    /// <summary>Сообщение о старте без прав для журнала главного окна (автозапуск при входе).</summary>
-    private string? _adminStartupNotice;
-
     /// <summary>Сообщение о сбое восстановления DoH для журнала главного окна (issue #90, #105).</summary>
     private string? _dohRecoveryNotice;
 
@@ -61,6 +57,24 @@ public partial class App : Application
         base.OnStartup(e);
 
         Log.Logger = ConfigureSerilog(new LoggerConfiguration()).CreateLogger();
+
+        // ═══ v1.7.2: права администратора обязательны (issue #103). ═══
+        // Обычный запуск обеспечивает манифест приложения (requireAdministrator): Windows сама
+        // показывает UAC и щиток на значке, поэтому собственного диалога и перезапуска с правами нет.
+        // Проверка здесь — только защита от обхода манифеста (например, запуск из задачи без Highest):
+        // без прав приложение не продолжает работу и не пытается поднять себя самостоятельно.
+        if (!IsRunningAsAdmin())
+        {
+            Log.Warning("FluxRoute is not running as administrator; startup aborted (app manifest requires elevation).");
+            WpfMessageBox.Show(
+                "FluxRoute требует прав администратора.\n\n"
+                + "Запустите FluxRoute.exe ещё раз и подтвердите запрос контроля учётных записей (UAC).",
+                "Требуются права администратора",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            Shutdown();
+            return;
+        }
 
         // ═══ v1.7.2: единственный экземпляр (issue #103) ═══
         // Автозапуск по реестру и по Планировщику одновременно (или повторный клик по ярлыку)
@@ -110,108 +124,6 @@ public partial class App : Application
             Log.Information("FluxRoute application host started. Arguments: {Arguments}", e.Args);
 
             var settingsService = _host.Services.GetRequiredService<ISettingsService>();
-
-            if (!IsRunningAsAdmin())
-            {
-                Log.Warning("FluxRoute is running without administrator privileges.");
-
-                var adminSettings = settingsService.Load();
-                // ═══ v1.7.2: автозапуск не спрашивает права и не перезапускается через UAC (issue #103) ═══
-                var isAutostartLaunch = IsAutostartLaunch(e.Args);
-                var decision = AdminStartupPolicy.Decide(
-                    isElevated: false,
-                    isAutostartLaunch: isAutostartLaunch,
-                    rememberChoice: adminSettings.RememberAdminChoice,
-                    continueWithoutAdmin: adminSettings.AdminChoiceContinueWithout);
-
-                if (decision == AdminStartupAction.RelaunchElevated)
-                {
-                    Log.Information("Admin prompt skipped: restarting as admin (remembered).");
-
-                    // ═══ Ревью 11–12: порядок «остановить → освободить блокировку → запустить копию»
-                    // соблюдается и в запомненном сценарии. Раньше копия с правами запускалась ДО
-                    // остановки старого процесса и лишь ждала блокировку (до 10 секунд), что при
-                    // медленной остановке сервисов заканчивалось отказом запуска. ═══
-                    // Продолжаем на UI dispatcher: ниже вызываются WPF Shutdown/MessageBox.
-                    await StopHostAndReleaseAsync().ConfigureAwait(true);
-
-                    if (RestartAsAdmin(e.Args))
-                    {
-                        Shutdown();
-                        return;
-                    }
-
-                    // ═══ Ревью 13: хост уже остановлен, а единственный экземпляр освобождён — продолжать
-                    // инициализацию нельзя (обращение к _host.Services упало бы). Завершаем приложение
-                    // аккуратно и сообщаем пользователю: защиту можно поднять повторным запуском. ═══
-                    Log.Warning("Remembered administrator elevation failed or was cancelled after host stop; shutting down.");
-
-                    WpfMessageBox.Show(
-                        "Запуск с правами администратора отменён.\n\n"
-                        + "FluxRoute закрывается, потому что службы уже были остановлены. "
-                        + "Запустите приложение снова и выберите режим без прав администратора.",
-                        "Перезапуск отменён",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Information);
-
-                    Shutdown();
-                    return;
-
-                }
-
-                if (decision == AdminStartupAction.ContinueWithNotice)
-                {
-                    // Автозапуск при входе в систему: запрос UAC здесь повторялся бы на каждом
-                    // логине и блокировал вход. Права для автозапуска даёт задача Планировщика.
-                    _adminStartupNotice = "FluxRoute запущен из автозапуска без прав администратора. "
-                        + "Чтобы автозапуск запускался сразу с правами, включите «Использовать планировщик для автозапуска».";
-                    Log.Information("Autostart launch without administrator privileges: UAC prompt skipped.");
-                }
-
-                if (decision == AdminStartupAction.PromptUser)
-                {
-                    // Временно переключаем, чтобы закрытие диалога не завершило приложение.
-                    ShutdownMode = ShutdownMode.OnExplicitShutdown;
-
-                    // ═══ Ревью 5: единственный экземпляр НЕ освобождается до показа диалога. Иначе
-                    // копия с правами, запущенная кнопкой «Перезапустить», начинала бы работу, пока
-                    // старый хост ещё останавливает сервисы. ═══
-                    var prompt = new AdminPromptWindow();
-                    prompt.ShowDialog();
-
-                    if (prompt.ChoiceMade && prompt.RememberChoice)
-                    {
-                        adminSettings.RememberAdminChoice = true;
-                        adminSettings.AdminChoiceContinueWithout = prompt.ContinueWithoutAdmin;
-                        TrySaveAdminSettings(settingsService, adminSettings);
-                        Log.Information("Admin choice saved: continueWithout={Choice}", prompt.ContinueWithoutAdmin);
-                    }
-
-                    if (prompt.RestartRequested)
-                    {
-                        // ═══ Ревью 5: сначала останавливаем хост и сервисы (и только затем освобождается
-                        // единственный экземпляр), после чего запускаем копию с правами. ═══
-                        Log.Information("User requested restart as administrator.");
-                        await RelaunchElevatedAfterHostStopAsync(e.Args).ConfigureAwait(true);
-                        return;
-                    }
-
-                    if (!prompt.ChoiceMade || !prompt.ContinueWithoutAdmin)
-                    {
-                        Log.Information("User did not choose to continue without administrator privileges.");
-                        Shutdown();
-                        return;
-                    }
-
-                    // Пользователь остался без прав: блокировку мы не отпускали, экземпляр наш.
-                    if (_singleInstance is not null && !_singleInstance.IsOwner)
-                    {
-                        Log.Warning("Единственный экземпляр потерян — завершаемся.");
-                        Shutdown();
-                        return;
-                    }
-                }
-            }
 
             ShutdownMode = ShutdownMode.OnMainWindowClose;
 
@@ -277,13 +189,6 @@ public partial class App : Application
 
             if (onboardingCompletedNow && mainWindow.DataContext is MainViewModel mainViewModel)
                 _ = mainViewModel.RunInitialProfileCheckAsync();
-
-            // Автозапуск без прав: вместо модального запроса UAC пишем понятное сообщение в журнал (issue #103).
-            if (_adminStartupNotice is { } startupNotice)
-            {
-                _adminStartupNotice = null;
-                ReportStartupNotice(startupNotice, "⚠️ Запуск без прав администратора");
-            }
 
             // Сбой восстановления DoH, если фоновая попытка успела завершиться до создания окна (issue #90, #105).
             ReportDohRecoveryNotice();
@@ -353,58 +258,6 @@ public partial class App : Application
     {
         await StopHostAsync().ConfigureAwait(false);
         ReleaseSingleInstance();
-    }
-
-    /// <summary>
-    /// Полная остановка перед перезапуском с правами (ревью 11–12): та же последовательность, что и при
-    /// обычном завершении — остановка поиска winws.exe и своих процессов защиты, draining TG-прокси,
-    /// остановка хоста, и только затем освобождение единственного экземпляра.
-    /// </summary>
-    internal async Task StopEverythingForElevationAsync()
-    {
-        var viewModel = MainWindow?.DataContext as MainViewModel;
-        if (viewModel is not null)
-        {
-            // Последовательность завершения освобождает единственный экземпляр последним шагом.
-            await viewModel.EnsureShutdownStartedAsync().ConfigureAwait(false);
-            return;
-        }
-
-        var hook = ShutdownPreparationHook;
-        if (hook is not null)
-        {
-            try
-            {
-                await hook().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                Log.Warning(ex, "Остановка фоновых сервисов перед перезапуском с правами завершилась ошибкой.");
-            }
-        }
-
-        await StopHostAndReleaseAsync().ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Перезапуск с правами по запросу пользователя из диалога прав: сначала полностью останавливаем
-    /// хост и сервисы (и освобождаем единственный экземпляр), затем запускаем копию с правами (ревью 5).
-    /// </summary>
-    private async Task RelaunchElevatedAfterHostStopAsync(string[] arguments)
-    {
-        // ═══ Ревью 6, 11–12: порядок «остановить → освободить блокировку → запустить копию» соблюдает
-        // та же полная последовательность, что и обычное завершение (защита, TG-прокси, хост), поэтому
-        // копия с правами не ждёт блокировку и не стартует при работающем старом движке. ═══
-        var coordinator = new Core.Helpers.ElevationRelaunchCoordinator(
-            () => RestartAsAdmin(arguments),
-            StopEverythingForElevationAsync,
-            Shutdown,
-            ex => Log.Error(ex, "Не удалось перезапустить приложение с правами администратора."));
-
-        await coordinator.RunAsync().ConfigureAwait(true);
-
-        if (!coordinator.ElevatedCopyStarted)
-            Log.Warning("Administrator elevation was cancelled or failed after shutdown.");
     }
 
     /// <summary>
@@ -606,26 +459,6 @@ public partial class App : Application
             _dohRecoveryNotice = null;
             viewModel.ReportStartupNotice(notice, "⚠️ Незавершённая операция DoH не восстановлена");
         }));
-    }
-
-    /// <summary>
-    /// Признак запуска из автозапуска: и Планировщик задач, и ветка Run передают «--minimized».
-    /// </summary>
-    private static bool IsAutostartLaunch(string[] arguments) =>
-        arguments.Contains(AdminStartupPolicy.AutostartArgument, StringComparer.OrdinalIgnoreCase);
-
-    private static void TrySaveAdminSettings(ISettingsService settingsService, AppSettings settings)
-    {
-        try
-        {
-            settingsService.Save(settings);
-        }
-        catch (Exception ex)
-        {
-            // Выбор режима прав — необязательная настройка. Если старый portable-каталог
-            // недоступен для записи, приложение всё равно должно продолжить запуск.
-            Log.Warning(ex, "Не удалось сохранить выбор режима прав администратора; продолжаем запуск.");
-        }
     }
 
     protected override void OnExit(ExitEventArgs e)
@@ -984,30 +817,5 @@ public partial class App : Application
         using var identity = WindowsIdentity.GetCurrent();
         var principal = new WindowsPrincipal(identity);
         return principal.IsInRole(WindowsBuiltInRole.Administrator);
-    }
-
-    private static bool RestartAsAdmin(string[] arguments)
-    {
-        try
-        {
-            var exePath = Core.Helpers.AppPathResolver.TryGetExecutablePath();
-            if (exePath is null)
-                return false;
-
-            var startInfo = new ProcessStartInfo(exePath)
-            {
-                UseShellExecute = true,
-                Verb = "runas"
-            };
-            foreach (var argument in arguments)
-                startInfo.ArgumentList.Add(argument);
-
-            return Process.Start(startInfo) is not null;
-        }
-        catch
-        {
-            // Пользователь отменил UAC или новый процесс не удалось запустить.
-            return false;
-        }
     }
 }
