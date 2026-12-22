@@ -1105,7 +1105,7 @@ public partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(ActiveServicesSummary));
         SaveSettings();
         if (_settingsLoaded)
-            ApplyOrchestratorEnabledState();
+            _ = ApplyOrchestratorEnabledStateAsync();
     }
     [ObservableProperty] private string orchestratorStatus = "Не запущен";
     [ObservableProperty] private string orchestratorNextCheck = "—";
@@ -1294,6 +1294,7 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool autoStartEnabled = false;
     partial void OnAutoStartEnabledChanged(bool value)
     {
+        if (!_settingsLoaded) return;
         AutoStartService.SetEnabled(value);
         SaveSettings();
         ApplyAutostartPlan(allowCreateTask: false);
@@ -1342,7 +1343,8 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool taskSchedulerAutoStart;
     partial void OnTaskSchedulerAutoStartChanged(bool value)
     {
-        if (_suppressTaskSchedulerChanged) return;
+        // При загрузке приоритет и задержка ещё не прочитаны. Задачу проверит ApplyAutostartPlan.
+        if (!_settingsLoaded || _suppressTaskSchedulerChanged) return;
         var exePath = Core.Helpers.AppPathResolver.ExecutablePath;
         if (!string.IsNullOrEmpty(exePath))
         {
@@ -1425,13 +1427,16 @@ public partial class MainViewModel : ObservableObject
                 wantsElevation: wantsElevation,
                 allowCreateTask: allowCreateTask);
 
-            if (plan.IsEmpty)
+            // Если задан автозапуск через Планировщик, восстановим отсутствующую задачу
+            // даже без запомненного выбора прав, но не перезапишем исправную при каждом старте.
+            var restoreMissingTask = allowCreateTask && TaskSchedulerAutoStart && !taskState.Exists;
+            if (plan.IsEmpty && !restoreMissingTask)
                 return;
 
             // ═══ Порядок важен: сначала создаём/чиним задачу Планировщика и только при успехе
             // убираем запись из ветки Run. Иначе при отсутствии прав (создание задачи с высшими
             // правами требует повышения) пользователь остался бы вообще без автозапуска.
-            if (plan.CreateOrFixScheduledTask)
+            if (plan.CreateOrFixScheduledTask || restoreMissingTask)
             {
                 var exePath = Core.Helpers.AppPathResolver.ExecutablePath;
                 if (string.IsNullOrEmpty(exePath))
@@ -1469,7 +1474,6 @@ public partial class MainViewModel : ObservableObject
 
             if (plan.RemoveRegistryEntry && _taskScheduler.GetState().Exists)
             {
-                AutoStartService.SetEnabled(false);
                 AutoStartEnabled = false;
                 Logs.Add("🧹 Автозапуск из ветки Run отключён: запись не умеет запускать приложение с правами.");
             }
@@ -1932,7 +1936,7 @@ public partial class MainViewModel : ObservableObject
         EngineUpdatesAllowUnlistedVersions = settings.EngineUpdatesAllowUnlistedVersions;
         TaskSchedulerAutoStart = settings.TaskSchedulerAutoStart;
         HighPriorityStartupEnabled = settings.HighPriorityStartupEnabled;
-        DelayedAutoStartSeconds = settings.DelayedAutoStartSeconds > 0 ? settings.DelayedAutoStartSeconds : 30;
+        DelayedAutoStartSeconds = Math.Clamp(settings.DelayedAutoStartSeconds, 0, 300);
         AutoLaunchProfile = settings.AutoLaunchProfile;
         SyncDomainsWithUI = settings.SyncDomainsWithUI;
         DefaultProfileFileName = settings.DefaultProfileFileName; // Дефолтный профиль для триггеров

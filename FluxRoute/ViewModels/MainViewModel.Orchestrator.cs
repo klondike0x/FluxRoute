@@ -1220,13 +1220,13 @@ public partial class MainViewModel
 
     // ── Применяем состояние OrchestratorEnabled ──
     // Вызывается при изменении флага через чекбокс/кнопку и при старте/стопе Zapret.
-    internal void ApplyOrchestratorEnabledState()
+    internal Task ApplyOrchestratorEnabledStateAsync()
     {
         if (OrchestratorEnabled)
         {
             // "Вооружён": если Zapret уже работает — сразу запускаем сервисы.
             if (IsRunning)
-                _ = StartOrchestratorServicesAsync();
+                return StartOrchestratorServicesAsync();
             else
                 Logs.Add("[Оркестратор] Режим авто: ожидаю запуск Zapret...");
         }
@@ -1239,24 +1239,30 @@ public partial class MainViewModel
             if (wasRunning)
             {
                 Logs.Add("[Оркестратор] Переход в ручной режим — перезапуск Zapret...");
+                long generation;
                 _suppressOrchestratorStop = true;
-                StopProtection(userInitiated: false);
-                _suppressOrchestratorStop = false;
+                try
+                {
+                    generation = StopProtection(userInitiated: false);
+                }
+                finally
+                {
+                    _suppressOrchestratorStop = false;
+                }
 
-                // Переключение режима оркестратора инициировал пользователь: предохранитель частоты
-                // здесь не нужен, но устаревший запуск после Stop всё равно отсекается поколением.
-                Start();
+                return RestartAfterStopAsync(generation, "переход в ручной режим");
             }
         }
+
+        return Task.CompletedTask;
     }
 
     // ── Кнопка "Запустить/Остановить оркестратор" на вкладке ──
     [RelayCommand]
     private void ToggleOrchestrator()
     {
+        // Сохранение и применение выполняет OnOrchestratorEnabledChanged.
         OrchestratorEnabled = !OrchestratorEnabled;
-        SaveSettings();
-        ApplyOrchestratorEnabledState();
     }
 
     // ── Вызывается из StartWinwsDirect/StartViaBatFallback после успешного старта ──

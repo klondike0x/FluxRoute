@@ -669,15 +669,15 @@ public partial class MainViewModel
 
         // ═══ Ревью 13: перед новым запуском дожидаемся завершения остановленного движка, иначе
         // старый процесс мог ещё держать WinDivert, когда поднимается новый. ═══
-        _ = RestartAfterStopAsync(restartGeneration);
+        _ = RestartAfterStopAsync(restartGeneration, "перезапуск после смены профиля");
     }
 
     /// <summary>
     /// Дожидается остановки защиты и запускает её заново ЧЕРЕЗ ЗАЩИЩЁННЫЙ путь: проверяются поколение
     /// (Stop пользователя или завершение приложения отменяют отложенный запуск), признак «остановлено
-    /// пользователем» и предохранитель — ревью 14.
+    /// пользователем»). Лимит для смены профиля уже учтён, ручное переключение режима его не расходует.
     /// </summary>
-    private async Task RestartAfterStopAsync(long restartGeneration)
+    private async Task RestartAfterStopAsync(long restartGeneration, string reason)
     {
         await AwaitPendingExitWaitsAsync().ConfigureAwait(true);
 
@@ -690,8 +690,7 @@ public partial class MainViewModel
         await StartProtectionAutomaticallyAsync(
             restartGeneration,
             ProtectionRestartKind.Interactive,
-            "перезапуск после смены профиля",
-            // Лимитер уже списал один токен при планировании этого профильного перезапуска.
+            reason,
             useLimiter: false).ConfigureAwait(true);
     }
 
@@ -829,11 +828,12 @@ public partial class MainViewModel
             var (directExitCode, directExitError) = SafeExitCode(winws);
             var directReport = WinwsExitDiagnostics.Describe(
                 directExitCode, directExitError, DateTimeOffset.Now - _winwsStartedAt);
-            if (!directReport.IsEarlyExit)
-                _winwsImmediateExitAttempts = 0; // запуск явно удался — счётчик повторов больше не нужен
-
             await RunOnUiThreadAsync(() =>
             {
+                // За время ожидания диспетчера пользователь мог уже сменить профиль.
+                if (ct.IsCancellationRequested || !ReferenceEquals(_runningProcess, winws)) return;
+                if (!directReport.IsEarlyExit)
+                    _winwsImmediateExitAttempts = 0;
                 StatusText = "Не запущено";
                 CurrentStrategy = "—";
                 RunningScriptName = "—";
@@ -1111,6 +1111,8 @@ public partial class MainViewModel
     /// <summary>Запланированные фоновые ожидания завершения своих процессов (ревью 11).</summary>
     private readonly System.Collections.Concurrent.ConcurrentBag<Task> _pendingExitWaits = new();
 
+    internal void TrackExitWait(Task wait) => _pendingExitWaits.Add(wait);
+
     /// <summary>
     /// Задачи отслеживания winws.exe (прямой запуск и BAT). Хранятся все: следующий запуск может
     /// перезаписать одну ссылку, но при завершении приложения дожидаемся КАЖДОЙ задачи (ревью 11–14).
@@ -1131,7 +1133,7 @@ public partial class MainViewModel
     /// поэтому объект не используется после <c>Dispose</c> (ревью 11).
     /// </summary>
     private void ScheduleExitWait(int pid) =>
-        _pendingExitWaits.Add(Task.Run(() =>
+        TrackExitWait(Task.Run(() =>
         {
             try
             {
@@ -1368,10 +1370,10 @@ public partial class MainViewModel
                 return;
             }
 
-            _trackedPids = new HashSet<uint>(_trackedPids) { (uint)winws.Id };
-
             await RunOnUiThreadAsync(() =>
             {
+                if (ct.IsCancellationRequested) return;
+                _trackedPids = new HashSet<uint>(_trackedPids) { (uint)winws.Id };
                 _runningProcess = winws;
                 PidText = SafePidText(winws);
                 AddZapretLog($"winws.exe запущен, PID: {winws.Id}");
@@ -1401,6 +1403,7 @@ public partial class MainViewModel
 
             await RunOnUiThreadAsync(() =>
             {
+                if (ct.IsCancellationRequested) return;
                 StatusText = "Не запущено";
                 CurrentStrategy = "—";
                 RunningScriptName = "—";

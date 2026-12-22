@@ -100,6 +100,37 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ManualMode_WaitsForExit_AndHonorsUserStop(bool userStops)
+    {
+        var vm = CreateViewModel();
+        var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            CreateLivingEngineProfile(vm, Path.Combine(_root, "engine"));
+            Assert.True(await vm.StartProtectionAutomaticallyForTests());
+            Assert.False(vm.OrchestratorEnabled);
+            vm.TrackExitWait(exit.Task);
+
+            var restart = vm.ApplyOrchestratorEnabledStateAsync();
+            Assert.False(restart.IsCompleted);
+            Assert.False(vm.IsRunning);
+            if (userStops)
+                vm.StopCommand.Execute(null);
+
+            exit.SetResult();
+            await restart.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(!userStops, vm.IsRunning);
+        }
+        finally
+        {
+            exit.TrySetResult();
+            vm.Cleanup();
+        }
+    }
+
     [Fact]
     public async Task AutomaticStart_WithoutProfile_ReportsFailure()
     {
