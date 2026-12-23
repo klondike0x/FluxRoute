@@ -16,6 +16,9 @@ FluxRoute/engine/
 # User-specific files (MonoDevelop/Xamarin Studio)
 *.userprefs
 
+# Local project memory
+/PROJECT_MEMORY.md
+
 # Mono auto generated files
 mono_crash.*
 
