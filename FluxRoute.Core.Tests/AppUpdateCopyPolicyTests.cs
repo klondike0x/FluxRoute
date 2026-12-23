@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using FluxRoute.Core.Services;
 
 namespace FluxRoute.Core.Tests;
@@ -12,9 +13,7 @@ namespace FluxRoute.Core.Tests;
 [Collection("RobocopyIntegration")]
 public sealed class AppUpdateCopyPolicyTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "FluxRouteUpdateTests", Guid.NewGuid().ToString("N"));
-
-    public AppUpdateCopyPolicyTests() => Directory.CreateDirectory(_root);
+    private readonly string _root = Directory.CreateTempSubdirectory("fr-update-").FullName;
 
     [Fact]
     public void PreservedDirectories_ContainEngineAndMods()
@@ -97,28 +96,43 @@ public sealed class AppUpdateCopyPolicyTests : IDisposable
     [Fact]
     public async Task BuildRobocopyCommand_CopiesFromAndToPathsWithCmdMetacharacters()
     {
-        var source = Path.Combine(_root, "Source&Utilities%Build");
-        var target = Path.Combine(_root, "Target&Utilities%Build");
+        // Exercise Unicode even when the runner's temp path is ASCII. A paired %VAR% must
+        // remain literal in the paths even when cmd has a value for it.
+        var source = Path.Combine(_root, "Источник & Utilities%FR_ROBOCOPY_TEST%");
+        var target = Path.Combine(_root, "Назначение & Utilities%FR_ROBOCOPY_TEST%");
         Directory.CreateDirectory(source);
         Directory.CreateDirectory(target);
         await File.WriteAllTextAsync(Path.Combine(source, "payload.txt"), "expected payload");
 
-        var batchPath = Path.Combine(_root, "copy-with-metacharacters.bat");
+        const string batchName = "copy-with-metacharacters.bat";
         var command = AppUpdateCopyPolicy.BuildRobocopyCommand(source, target);
+        // Match the portable updater: switch cmd to UTF-8 before it reads the Unicode paths.
+        // Otherwise headless cmd can decode the BAT as OEM text and robocopy cannot find them.
         await File.WriteAllTextAsync(
-            batchPath,
-            $"@echo off\r\nrobocopy {command}\r\nexit /b %ERRORLEVEL%\r\n");
+            Path.Combine(_root, batchName),
+            $"@echo off\r\nchcp 65001 > nul || exit /b 125\r\nrobocopy {command}\r\nexit /b %ERRORLEVEL%\r\n");
 
-        using var process = Process.Start(new ProcessStartInfo("cmd.exe")
+        var startInfo = new ProcessStartInfo("cmd.exe")
         {
             UseShellExecute = false,
             CreateNoWindow = true,
             WorkingDirectory = _root,
-            ArgumentList = { "/c", batchPath }
-        })!;
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+            ArgumentList = { "/d", "/v:off", "/c", @".\" + batchName }
+        };
+        startInfo.Environment["FR_ROBOCOPY_TEST"] = "unexpected-expansion";
+
+        using var process = Process.Start(startInfo)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
 
-        Assert.True(AppUpdateCopyPolicy.IsCopySuccessful(process.ExitCode), $"robocopy завершился с кодом {process.ExitCode}");
+        Assert.True(
+            AppUpdateCopyPolicy.IsCopySuccessful(process.ExitCode),
+            $"BAT/robocopy завершился с кодом {process.ExitCode}:\n{await stdout}\n{await stderr}");
         Assert.Equal("expected payload", await File.ReadAllTextAsync(Path.Combine(target, "payload.txt")));
     }
 

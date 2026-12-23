@@ -571,13 +571,14 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         Task clientTask = ForwardDown();
         Task monitorTask = MonitorFirstResponse();
         Task first = await Task.WhenAny(upstreamTask, clientTask, noRelay.Task);
-        bool noRelayTriggered = first == noRelay.Task;
         linked.Cancel();
 
         // Wait for both directions before disposing the upstream socket and crypto.
         try { await Task.WhenAll(upstreamTask, clientTask, monitorTask); } catch { }
 
-        if (noRelayTriggered)
+        // The timeout monitor signals noRelay before cancelling the socket reads.
+        // Either cancelled read can win WhenAny before the asynchronous signal is observed.
+        if (noRelay.Task.IsCompletedSuccessfully)
             throw new UpstreamDidNotRelayException("Telegram не ответил через TCP-маршрут за 10 секунд");
 
         if ((first == clientTask || first == upstreamTask) && Volatile.Read(ref upstreamResponded) == 0
