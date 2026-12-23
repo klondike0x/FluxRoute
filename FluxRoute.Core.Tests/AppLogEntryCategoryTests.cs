@@ -27,6 +27,7 @@ public sealed class AppLogEntryCategoryTests
 
     [Theory]
     [InlineData(AppLogCategory.Zapret, "❌ Ошибка при сканировании")]
+    [InlineData(AppLogCategory.Zapret, "❌ Ошибка запуска: отказано в доступе")]
     [InlineData(AppLogCategory.App, "❌ После полного восстановления winws.exe не запустился.")]
     public void EngineError_IsVisibleInBothZapretAndErrorFilters(AppLogCategory source, string message)
     {

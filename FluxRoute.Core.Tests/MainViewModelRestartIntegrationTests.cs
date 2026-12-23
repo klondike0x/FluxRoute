@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using FluxRoute.AI.Services;
+using FluxRoute.Core.Models;
 using FluxRoute.Core.Services;
 using FluxRoute.Services;
 using FluxRoute.Updater.Services;
@@ -53,6 +54,30 @@ public sealed class MainViewModelRestartIntegrationTests : IDisposable
 
             Assert.True(await vm.StartProtectionAutomaticallyForTests());
             Assert.True(vm.IsRunning);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    [Fact]
+    public async Task AutomaticStart_InvalidEngineExecutable_ReportsZapretError()
+    {
+        var vm = CreateViewModel();
+        try
+        {
+            var engineDir = Path.Combine(_root, "engine");
+            CreateDirectExitProfile(vm, engineDir);
+            File.WriteAllText(Path.Combine(engineDir, "bin", "winws.exe"), "not a Windows executable");
+
+            Assert.False(await vm.StartProtectionAutomaticallyForTests());
+            Assert.False(vm.IsRunning);
+
+            var message = Assert.Single(vm.ZapretLogs, log =>
+                log.StartsWith("❌ Ошибка запуска:", StringComparison.Ordinal));
+            var entry = LogsViewModel.CreateEntry(AppLogCategory.Zapret, message);
+            Assert.True(LogsViewModel.MatchesCategory(entry, "Zapret", errorsOnly: true));
         }
         finally
         {

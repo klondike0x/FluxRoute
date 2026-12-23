@@ -514,7 +514,7 @@ public partial class MainViewModel
         }
         catch (Exception ex)
         {
-            Logs.Add($"Ошибка запуска: {ex.Message}");
+            AddZapretLog($"❌ Ошибка запуска: {ex.Message}");
             AddToRecentLogs("❌ Ошибка запуска");
             return false;
         }
@@ -751,11 +751,7 @@ public partial class MainViewModel
 
         var cmdProcess = Process.Start(psi);
         if (cmdProcess is null)
-        {
-            AddZapretLog("Не удалось запустить процесс.");
-            AddToRecentLogs("❌ Ошибка запуска");
-            return;
-        }
+            throw new InvalidOperationException("Не удалось запустить процесс BAT-профиля.");
 
         _startedViaBatFallback = true;
         StatusText = "Запущено";
