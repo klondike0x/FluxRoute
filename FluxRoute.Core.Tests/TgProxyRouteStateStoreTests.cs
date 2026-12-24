@@ -135,6 +135,26 @@ public sealed class TgProxyRouteStateStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task AllRoutesCooling_OnlyOneEarlyProbeWhileTcpAlsoPaused()
+    {
+        var store = new TgProxyRouteStateStore(StatePath);
+        await using var server = new TgWsProxyServer(routeStateStore: store);
+        var info = new TgWsProxyProtocol.HandshakeInfo(2, false, false, 2,
+            TgWsProxyProtocol.IntermediateTag, TgWsProxyProtocol.IntermediateTransport,
+            new byte[TgWsProxyProtocol.KeyMaterialSize]);
+        var options = new TgWsProxyOptions { CloudflareEnabled = false };
+        var ws = server.OrderWebSocketCandidates(info, options);
+        var cooldowns = ws.Select(c => c.RouteKey).Concat(server.OrderTcpFallbackCandidates(info, options).Select(c => c.RouteKey))
+            .ToDictionary(k => TgWsProxyServer.BuildRouteStateKey(2, false, k), _ => DateTimeOffset.UtcNow.AddMinutes(2).UtcTicks);
+        cooldowns[TgWsProxyServer.BuildRouteStateKey(2, false, ws[1].RouteKey)] = DateTimeOffset.UtcNow.AddMinutes(1).UtcTicks;
+        store.Save(new TgProxyRouteState(new Dictionary<string, string>(), cooldowns));
+        server.RestoreRouteState();
+        Assert.Equal(ws[1], Assert.Single(server.OrderWebSocketCandidates(info, options)));
+        Assert.Empty(server.OrderWebSocketCandidates(info, options));
+        Assert.Empty(server.OrderTcpFallbackCandidates(info, options));
+    }
+
+    [Fact]
     public void ResolveDataCenterTargets_PreservesCustomPrimaryAndAddsKnownDefaultFallback()
     {
         var targets = TgWsProxyServer.ResolveDataCenterTargets(2, isTest: false, new TgWsProxyOptions

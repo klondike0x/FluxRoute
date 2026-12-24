@@ -169,6 +169,7 @@ public sealed class TgProxySettings
     // Cloudflare Proxy
     public bool CfProxyEnabled { get; set; } = true;
     public bool CfProxyPriority { get; set; } = false;
+    public bool CfUsePlainWebSocket { get; set; } = true;
     public bool CfDomainEnabled { get; set; } = false;
     public string CfDomain { get; set; } = "";
     public string CfWorkerDomains { get; set; } = "";

@@ -20,6 +20,9 @@ public partial class MainViewModel
     private bool tgProxyRunning;
 
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
+    private string tgProxyReplyStatus = "";
+
+    [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
     private bool tgProxyInstalled;
 
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
@@ -74,6 +77,10 @@ public partial class MainViewModel
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
     private bool tgProxyCfPriority = false;
     partial void OnTgProxyCfPriorityChanged(bool value) => SaveSettings();
+
+    [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
+    private bool tgProxyCfUsePlainWebSocket = true;
+    partial void OnTgProxyCfUsePlainWebSocketChanged(bool value) => SaveSettings();
 
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
     private bool tgProxyCfDomainEnabled;
@@ -302,6 +309,10 @@ public partial class MainViewModel
         // Клиент DoH приходит из DI (именованный HttpClient), а не создаётся внутри резолвера.
         var server = new TgWsProxyServer(_httpClientFactory);
         server.Log += AppendTgLog;
+        server.FirstResponse += details => Application.Current?.Dispatcher.BeginInvoke(() =>
+        {
+            if (_tgWsProxy == server) TgProxyReplyStatus = $"Первый ответ в последней подтверждённой сессии: {details}";
+        });
         try
         {
             server.Start(new TgWsProxyOptions
@@ -312,6 +323,7 @@ public partial class MainViewModel
                 DataCenterTargets = targets,
                 CloudflareEnabled = TgProxyCfEnabled,
                 CloudflarePriority = TgProxyCfPriority,
+                CfUsePlainWebSocket = TgProxyCfUsePlainWebSocket,
                 CloudflareDomainEnabled = TgProxyCfDomainEnabled,
                 CloudflareDomain = TgProxyCfDomain.Trim(),
                 CloudflareWorkerDomains = ParseDomainList(TgProxyCfWorkerDomains),
@@ -321,6 +333,7 @@ public partial class MainViewModel
                 Verbose = TgProxyVerbose
             });
             _tgWsProxy = server;
+            TgProxyReplyStatus = "Ответов от маршрутов пока нет";
             TgProxyRunning = true;
             AddTgProxyLog("▶ TG WS Proxy запущен (встроенный C#)");
             AddTgProxyLog($"Слушает: {TgProxyHost}:{port}");
@@ -343,6 +356,7 @@ public partial class MainViewModel
     {
         var server = _tgWsProxy;
         _tgWsProxy = null;
+        TgProxyReplyStatus = "";
         TgProxyRunning = false;
 
         if (server is null)

@@ -1967,6 +1967,7 @@ public partial class MainViewModel : ObservableObject
             && settings.TgProxy.BufKb == 256
             && settings.TgProxy.CfProxyPriority;
         TgProxyCfPriority = legacyTgProxyDefaults ? false : settings.TgProxy.CfProxyPriority;
+        TgProxyCfUsePlainWebSocket = settings.TgProxy.CfUsePlainWebSocket;
         TgProxyCfDomainEnabled = settings.TgProxy.CfDomainEnabled;
         TgProxyCfDomain = settings.TgProxy.CfDomain;
         TgProxyCfWorkerDomains = settings.TgProxy.CfWorkerDomains;
@@ -2047,6 +2048,7 @@ public partial class MainViewModel : ObservableObject
                 DcIps = TgProxyDcIps,
                 CfProxyEnabled = TgProxyCfEnabled,
                 CfProxyPriority = TgProxyCfPriority,
+                CfUsePlainWebSocket = TgProxyCfUsePlainWebSocket,
                 CfDomainEnabled = TgProxyCfDomainEnabled,
                 CfDomain = TgProxyCfDomain,
                 CfWorkerDomains = TgProxyCfWorkerDomains,

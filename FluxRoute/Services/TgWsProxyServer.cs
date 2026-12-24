@@ -16,6 +16,7 @@ internal sealed class TgWsProxyOptions
         new Dictionary<int, string>();
     internal bool CloudflareEnabled { get; init; } = true;
     internal bool CloudflarePriority { get; init; } = false;
+    internal bool CfUsePlainWebSocket { get; init; } = true;
     internal bool CloudflareDomainEnabled { get; init; }
     internal string CloudflareDomain { get; init; } = string.Empty;
     internal IReadOnlyList<string> CloudflareWorkerDomains { get; init; } = Array.Empty<string>();
@@ -88,18 +89,24 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
     }
     private readonly ConcurrentDictionary<string, long> _routeCooldowns = new();
     private readonly ConcurrentDictionary<string, string> _preferredRoutes = new();
+    private readonly SemaphoreSlim _dialSlots = new(16, 16);
+    private readonly Dictionary<string, long> _nextProbe = new();
 
     // ═══ v1.7.2 (issue #104): состояние маршрутов переживает перезапуск приложения и ПК ═══
     private int _routeStateSavePending;
 
     internal readonly record struct WebSocketCandidate(
-        string Target, string Host, string RouteKey, bool ResolveTarget, bool IsFront);
+        string Target, string Host, string RouteKey, bool ResolveTarget, bool IsFront, bool PlainWs = false)
+    {
+        internal int Port => PlainWs ? 80 : 443;
+    }
     internal readonly record struct TcpFallbackCandidate(string Target, int Port, string RouteKey);
 
     private sealed class UpstreamDidNotRelayException(string message) : IOException(message);
 
     internal bool IsRunning { get; private set; }
     internal event Action<string>? Log;
+    internal event Action<string>? FirstResponse;
 
     internal void Start(TgWsProxyOptions options)
     {
@@ -114,6 +121,7 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
             if (IsRunning) return;
             _routeCooldowns.Clear();
             _preferredRoutes.Clear();
+            _nextProbe.Clear();
             RestoreRouteState();
             IPAddress address = ResolveListenAddress(options.ListenHost);
             _listener = new TcpListener(address, options.ListenPort);
@@ -125,6 +133,8 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         }
 
         WriteLog($"▶ TG WS Proxy (C#) слушает {options.ListenHost}:{options.ListenPort}");
+        if (options.CloudflareEnabled && options.CfUsePlainWebSocket)
+            WriteLog("⚠ CF-прокси и Worker: WS:80 без TLS. Прямые WebSocket: WSS:443.");
         var sessionPool = new SemaphoreSlim(
             Math.Clamp(options.MaxConcurrentSessions, 1, 64),
             Math.Clamp(options.MaxConcurrentSessions, 1, 64));
@@ -273,56 +283,79 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                 using var crypto = TgWsProxyProtocol.CreateCrypto(info.ClientKeyMaterial, options.Secret, relayHandshake);
                 WriteLog($"#{id}: DC{info.DataCenter}{(info.IsMedia ? " media" : string.Empty)} подключение");
 
-                var websocketCandidates = OrderWebSocketCandidates(info, options);
+                var websocketCandidates = OrderWebSocketCandidates(info, options, epoch);
                 if (websocketCandidates.Count == 0)
                     WriteLog($"#{id}: все WebSocket-маршруты DC{info.DataCenter} на паузе; пробуем TCP fallback.");
 
-                foreach (var candidate in websocketCandidates)
+                // Bound pre-relay work across all candidates, including DNS. Established
+                // relays keep the server lifetime token and are not limited by this budget.
+                using var websocketBudget = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
+                websocketBudget.CancelAfter(TimeSpan.FromSeconds(24));
+                long started = Environment.TickCount64;
+                void ReportReply(string transport)
                 {
-                    string? candidateTarget = candidate.ResolveTarget
-                        ? await _dnsResolver.ResolveIpv4Async(candidate.Target, serverToken)
-                        : candidate.Target;
-                    if (string.IsNullOrWhiteSpace(candidateTarget))
-                    {
-                        MarkRouteFailure(info.DataCenter, info.IsMedia, candidate.RouteKey, candidate.IsFront, epoch);
-                        if (options.Verbose)
-                            WriteLog($"#{id}: DNS не разрешил {candidate.Host}");
-                        continue;
-                    }
+                    if (serverToken.IsCancellationRequested) return;
+                    WriteLog($"#{id}: первый ответ через {transport} передан клиенту за {Environment.TickCount64 - started} мс");
+                    FirstResponse?.Invoke($"{DateTime.Now:HH:mm:ss} · DC{info.DataCenter}{(info.IsMedia ? " media" : "")} · {transport}");
+                }
 
-                    bool bridgeStarted = false;
+                async Task<TgWsSocket> Dial(WebSocketCandidate candidate, CancellationToken token)
+                {
+                    // Give the preferred route a head start without waiting for its timeout.
+                    if (candidate != websocketCandidates[0] && Environment.TickCount64 - started < 200)
+                        await Task.Delay(200, token);
+                    await _dialSlots.WaitAsync(token);
                     try
                     {
-                        await using var ws = await TgWsSocket.ConnectAsync(
+                        string? candidateTarget = candidate.ResolveTarget
+                            ? await _dnsResolver.ResolveIpv4Async(candidate.Target, token)
+                            : candidate.Target;
+                        if (string.IsNullOrWhiteSpace(candidateTarget))
+                            throw new IOException("DNS не вернул адрес");
+
+                        return await TgWsSocket.ConnectAsync(
                             candidateTarget, candidate.Host, candidate.Host,
                             info.IsTest ? "/apiws_test" : "/apiws",
-                            options.BufferSize, options.PreferIPv4, TimeSpan.FromSeconds(8), serverToken);
-                        await ws.SendBinaryAsync(relayHandshake, serverToken);
-                        WriteLog($"#{id}: WebSocket {candidate.Host} подключён через {candidateTarget}");
-                        bridgeStarted = true;
-                        bool relayed = await BridgeWebSocketAsync(local, ws.ReceiveDataAsync, ws.SendBatchAsync, crypto, relayHandshake,
-                            info.TransportWord, options, serverToken);
-                        if (relayed)
-                            MarkRouteSuccess(info.DataCenter, info.IsMedia, candidate.RouteKey, epoch);
-                        return;
+                            options.BufferSize, options.PreferIPv4, TimeSpan.FromSeconds(8), token,
+                            candidate.Port, useTls: !candidate.PlainWs);
                     }
-                    catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
-                    {
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        MarkRouteFailure(info.DataCenter, info.IsMedia, candidate.RouteKey, candidate.IsFront, epoch);
-                        if (options.Verbose || ex is UpstreamDidNotRelayException)
-                            WriteLog($"#{id}: WS {candidate.Host} недоступен — {ex.Message}");
-
-                        // Once the bridge has read client bytes, the stream cannot be replayed
-                        // through another upstream. Close this session so Telegram retries with
-                        // the next route instead of receiving a truncated handshake.
-                        if (bridgeStarted)
-                            return;
-                    }
+                    finally { _dialSlots.Release(); }
                 }
+
+                void Failed(WebSocketCandidate route, Exception error)
+                {
+                    MarkRouteFailure(info.DataCenter, info.IsMedia, route.RouteKey, route.IsFront, epoch);
+                    if (options.Verbose || error is UpstreamDidNotRelayException)
+                        WriteLog($"#{id}: WS {route.Host}:{route.Port} недоступен — {error.Message}");
+                }
+
+                var selected = await SelectSocketAsync(websocketCandidates, Dial, Failed, websocketBudget.Token);
+                if (serverToken.IsCancellationRequested && selected is null) return;
+                if (selected is { } winner)
+                {
+                    var (candidate, ws) = winner;
+                    await using var connection = ws;
+                    try
+                    {
+                        // Only the winning upgrade sees the MTProto handshake. Never replay it.
+                        await ws.SendBinaryAsync(relayHandshake, websocketBudget.Token);
+                        websocketBudget.CancelAfter(Timeout.InfiniteTimeSpan);
+                        WriteLog($"#{id}: WebSocket {candidate.Host} открыт, ожидаем данные");
+                        await BridgeWebSocketAsync(local, ws.ReceiveDataAsync, ws.SendBatchAsync, crypto, relayHandshake,
+                            info.TransportWord, options, serverToken, () =>
+                            {
+                                MarkRouteSuccess(info.DataCenter, info.IsMedia, candidate.RouteKey, epoch);
+                                ReportReply($"WS {candidate.Host}:{candidate.Port}");
+                            });
+                    }
+                    catch (Exception ex) when (!serverToken.IsCancellationRequested)
+                    {
+                        Failed(candidate, ex);
+                    }
+                    return;
+                }
+                if (websocketBudget.IsCancellationRequested)
+                    WriteLog($"#{id}: исчерпан общий бюджет подключения WebSocket; пробуем TCP fallback.");
 
                 var tcpCandidates = OrderTcpFallbackCandidates(info, options);
                 if (tcpCandidates.Count == 0)
@@ -361,9 +394,11 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                             // Once the relay handshake or client payload is sent, the MTProto
                             // crypto stream cannot safely be replayed to another upstream. If this
                             // endpoint fails, cool it down so a new client session tries the next one.
-                            bool relayed = await BridgeTcpAsync(local, tcp, relayHandshake, crypto, options, serverToken);
-                            if (relayed)
+                            await BridgeTcpAsync(local, tcp, relayHandshake, crypto, options, serverToken, firstResponse: () =>
+                            {
                                 MarkTcpRouteSuccess(info.DataCenter, info.IsMedia, candidate.RouteKey, epoch);
+                                ReportReply($"TCP {candidate.Target}:{candidate.Port}");
+                            });
                             WriteLog($"#{id}: TCP fallback {candidate.Target}:{candidate.Port} завершён");
                         }
                         catch (UpstreamDidNotRelayException ex)
@@ -389,11 +424,61 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         }
     }
 
+    // Only probe early when TCP is also exhausted. Never clear the entire cooldown table.
+    private IReadOnlyList<WebSocketCandidate> TryProbePausedRoute(
+        TgWsProxyProtocol.HandshakeInfo info, TgWsProxyOptions options, long epoch)
+    {
+        string key = GetRoutePreferenceKey(info.DataCenter, info.IsMedia);
+        lock (_gate)
+        {
+            long now = Environment.TickCount64;
+            if (_epoch != epoch || _nextProbe.GetValueOrDefault(key) > now) return [];
+            _nextProbe[key] = now + 10_000;
+            return BuildWebSocketCandidates(info, options)
+                .OrderBy(c => _routeCooldowns.GetValueOrDefault(BuildRouteStateKey(info.DataCenter, info.IsMedia, c.RouteKey)))
+                .Take(1).ToArray();
+        }
+    }
+
+    internal static async Task<(WebSocketCandidate Route, T Socket)?> SelectSocketAsync<T>(
+        IReadOnlyList<WebSocketCandidate> routes, Func<WebSocketCandidate, CancellationToken, Task<T>> dial,
+        Action<WebSocketCandidate, Exception> failed, CancellationToken budget) where T : class, IAsyncDisposable
+    {
+        using var race = CancellationTokenSource.CreateLinkedTokenSource(budget);
+        T? winner = null;
+        WebSocketCandidate route = default;
+        try
+        {
+            await Parallel.ForEachAsync(routes.DistinctBy(c => c.RouteKey, StringComparer.OrdinalIgnoreCase),
+                new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = race.Token }, async (candidate, ct) =>
+                {
+                    T socket;
+                    try { socket = await dial(candidate, ct); }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        if (!ct.IsCancellationRequested) failed(candidate, ex);
+                        return;
+                    }
+                    if (!ct.IsCancellationRequested && Interlocked.CompareExchange(ref winner, socket, null) is null)
+                    {
+                        route = candidate;
+                        race.Cancel();
+                    }
+                    else await socket.DisposeAsync();
+                });
+        }
+        catch (OperationCanceledException) when (race.IsCancellationRequested) { }
+        if (winner is null) return null;
+        if (!budget.IsCancellationRequested) return (route, winner);
+        await winner.DisposeAsync();
+        return null;
+    }
+
     internal static async Task<bool> BridgeWebSocketAsync(Stream local,
         Func<CancellationToken, Task<byte[]?>> receiveDataAsync,
         Func<IReadOnlyList<byte[]>, CancellationToken, Task> sendBatchAsync,
         TgWsProxyProtocol.CryptoBridge crypto, byte[] relayHandshake,
-        uint transport, TgWsProxyOptions options, CancellationToken serverToken)
+        uint transport, TgWsProxyOptions options, CancellationToken serverToken, Action? firstResponse = null)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
         var ct = linked.Token;
@@ -438,10 +523,10 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                     byte[]? packet = await receiveDataAsync(ct);
                     if (packet is null) break;
                     if (packet.Length == 0) continue;
-                    Interlocked.Exchange(ref upstreamResponded, 1);
                     byte[] plain = crypto.UpstreamDecrypt.Transform(packet);
                     byte[] encrypted = crypto.ClientEncrypt.Transform(plain);
                     await local.WriteAsync(encrypted, ct);
+                    if (Interlocked.Exchange(ref upstreamResponded, 1) == 0) firstResponse?.Invoke();
                 }
             }
             catch (OperationCanceledException) { }
@@ -497,7 +582,7 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
     internal static async Task<bool> BridgeTcpAsync(NetworkStream local, TcpClient upstream,
         byte[] relayHandshake, TgWsProxyProtocol.CryptoBridge crypto,
         TgWsProxyOptions options, CancellationToken serverToken,
-        TimeSpan? firstResponseTimeout = null)
+        TimeSpan? firstResponseTimeout = null, Action? firstResponse = null)
     {
         using NetworkStream remote = upstream.GetStream();
         await remote.WriteAsync(relayHandshake.ToArray(), serverToken);
@@ -537,9 +622,9 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                 {
                     int read = await remote.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
                     if (read == 0) break;
-                    Interlocked.Exchange(ref upstreamResponded, 1);
                     byte[] plain = crypto.UpstreamDecrypt.Transform(buffer.AsSpan(0, read));
                     await local.WriteAsync(crypto.ClientEncrypt.Transform(plain), ct);
+                    if (Interlocked.Exchange(ref upstreamResponded, 1) == 0) firstResponse?.Invoke();
                 }
             }
             catch (OperationCanceledException) { }
@@ -588,7 +673,7 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
         return Volatile.Read(ref upstreamResponded) != 0;
     }
     internal IReadOnlyList<WebSocketCandidate> OrderWebSocketCandidates(
-        TgWsProxyProtocol.HandshakeInfo info, TgWsProxyOptions options)
+        TgWsProxyProtocol.HandshakeInfo info, TgWsProxyOptions options, long epoch = 0)
     {
         int dc = TgWsProxyProtocol.GetWebSocketDataCenter(info.DataCenter);
         string preferenceKey = GetRoutePreferenceKey(dc, info.IsMedia);
@@ -597,9 +682,11 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
             .Where(candidate => !IsRouteCooling(dc, info.IsMedia, candidate.RouteKey))
             .ToList();
         // Не сбрасываем cooldown всех маршрутов одновременно: иначе при полном отказе upstream
-        // каждая новая сессия снова перебирала бы те же WS-хосты. Пока паузы активны, сразу
-        // переходим к TCP fallback; после истечения cooldown выбор WS-маршрутов возобновится.
-        if (fresh.Count == 0) return [];
+        // каждая новая сессия снова перебирала бы те же WS-хосты. Если и TCP на паузе,
+        // разрешаем одну пробу на DC и тип трафика раз в 10 секунд.
+        if (fresh.Count == 0)
+            return OrderTcpFallbackCandidates(info, options).Count > 0 ? []
+                : TryProbePausedRoute(info, options, epoch);
 
         if (_preferredRoutes.TryGetValue(preferenceKey, out string? preferred))
         {
@@ -668,6 +755,11 @@ internal sealed class TgWsProxyServer : IDisposable, IAsyncDisposable
                     $"front:{frontHost}", true, true));
             }
         }
+
+        // Keep WSS cooldowns and preferred routes separate from WS on port 80.
+        if (options.CfUsePlainWebSocket)
+            for (int i = 0; i < frontCandidates.Count; i++)
+                frontCandidates[i] = frontCandidates[i] with { PlainWs = true, RouteKey = $"front80:{frontCandidates[i].Host}" };
 
         if (options.CloudflarePriority && !info.IsMedia)
             candidates.InsertRange(0, frontCandidates);
