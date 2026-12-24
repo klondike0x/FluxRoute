@@ -31,8 +31,6 @@
 
 </div>
 
-> In development: **[1.7.2](changelog/1.7.2.md)** — startup, protection, DoH and TG WS Proxy fixes for issues #90, #99–106 and #108.
-
 ---
 
 > [!IMPORTANT]
