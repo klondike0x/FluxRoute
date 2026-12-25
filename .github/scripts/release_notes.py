@@ -18,7 +18,7 @@ GPG_FINGERPRINT = "4001 5491 B3A6 3D77 7855 FEC0 8DA8 2B54 BDED 31AE"
 _VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 _DATE_RE = re.compile(rf"^{DATE_PATTERN}$")
 _HEADER_RE = re.compile(
-    rf"^# FluxRoute (?P<version>[0-9]+\.[0-9]+\.[0-9]+) — (?P<date>{DATE_PATTERN})$"
+    rf"^# FluxRoute v(?P<version>[0-9]+\.[0-9]+\.[0-9]+) — (?P<date>{DATE_PATTERN})$"
 )
 _NAVIGATION_PREFIX = "[Все версии](CHANGELOG.md)"
 
@@ -74,7 +74,7 @@ def build_release_notes(
     if match is None:
         raise ReleaseNotesError(
             f"Журнал {source} должен начинаться с финализированного заголовка "
-            f"«# FluxRoute {version} — ДД.ММ.ГГГГ»."
+            f"«# FluxRoute v{version} — ДД.ММ.ГГГГ»."
         )
     if match["version"] != version:
         raise ReleaseNotesError(
@@ -105,7 +105,7 @@ def build_release_notes(
     body = "\n".join(body_lines)
 
     notes = [
-        f"## FluxRoute {version} — {release_date}",
+        f"## FluxRoute {tag} — {release_date}",
         "",
         body,
         "",
@@ -113,7 +113,7 @@ def build_release_notes(
         "",
         "## 📦 Артефакты и проверка",
         "",
-        f"Официальный релиз FluxRoute {version}. Артефакты собраны из подписанного "
+        f"Официальный релиз FluxRoute {tag}. Артефакты собраны из подписанного "
         "Git-тега и опубликованы как immutable release.",
         "",
         f"**Файлы:** `FluxRoute-{tag}-portable.zip`, `FluxRoute-{tag}-installer.exe`, "

@@ -12,7 +12,7 @@ from release_notes import ReleaseNotesError, build_release_notes
 
 VERSION = "1.7.2"
 TAG = "v1.7.2"
-FINALIZED_HEADER = "# FluxRoute 1.7.2 — 25.12.2026"
+FINALIZED_HEADER = "# FluxRoute v1.7.2 — 25.12.2026"
 NAVIGATION = (
     "[Все версии](CHANGELOG.md) · "
     "[PR #107](https://github.com/klondike0x/FluxRoute/pull/107)"
@@ -51,10 +51,11 @@ class ReleaseNotesTests(unittest.TestCase):
 
         notes = self.build()
 
-        self.assertTrue(notes.startswith("## FluxRoute 1.7.2 — 26.12.2026\n\n"))
+        self.assertTrue(notes.startswith("## FluxRoute v1.7.2 — 26.12.2026\n\n"))
         self.assertIn(BODY.rstrip(), notes)
         self.assertNotIn(NAVIGATION, notes)
         self.assertNotIn("в разработке", notes.casefold())
+        self.assertIn("Официальный релиз FluxRoute v1.7.2.", notes)
         self.assertIn("## 📦 Артефакты и проверка", notes)
         self.assertIn("`FluxRoute-v1.7.2-portable.zip`", notes)
         self.assertIn("`FluxRoute-v1.7.2-installer.exe`", notes)
@@ -73,7 +74,7 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertNotIn("\r", notes)
 
     def test_rejects_journal_still_in_development(self) -> None:
-        self.write_finalized("# FluxRoute 1.7.2 — в разработке")
+        self.write_finalized("# FluxRoute v1.7.2 — в разработке")
 
         with self.assertRaisesRegex(ReleaseNotesError, "ещё не финализирован"):
             self.build()
@@ -97,7 +98,7 @@ class ReleaseNotesTests(unittest.TestCase):
             self.build()
 
     def test_rejects_version_mismatch_in_header(self) -> None:
-        self.write_finalized("# FluxRoute 1.7.1 — 25.12.2026")
+        self.write_finalized("# FluxRoute v1.7.1 — 25.12.2026")
 
         with self.assertRaisesRegex(ReleaseNotesError, "относится к версии 1.7.1"):
             self.build()
@@ -108,8 +109,9 @@ class ReleaseNotesTests(unittest.TestCase):
 
     def test_rejects_invalid_source_or_release_date(self) -> None:
         cases = [
-            ("# FluxRoute 1.7.2 — 31.02.2026", "26.12.2026", "некорректная дата"),
-            ("# FluxRoute 1.7.2 — 25.12.26", "26.12.2026", "финализированного заголовка"),
+            ("# FluxRoute v1.7.2 — 31.02.2026", "26.12.2026", "некорректная дата"),
+            ("# FluxRoute v1.7.2 — 25.12.26", "26.12.2026", "финализированного заголовка"),
+            ("# FluxRoute 1.7.2 — 25.12.2026", "26.12.2026", "финализированного заголовка"),
             (FINALIZED_HEADER, "2026-12-26", "ожидается дата в формате"),
         ]
         for header, release_date, expected in cases:
