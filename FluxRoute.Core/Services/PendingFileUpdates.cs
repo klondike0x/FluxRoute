@@ -272,6 +272,51 @@ public static class PendingFileUpdates
         Record(engineDirectory, [relativePath]);
     }
 
+    /// <summary>
+    /// Снимает отложенную замену файла, если актуальная версия уже записана в каталог движка.
+    /// Сначала удаляется устаревший <c>.new</c>, затем путь убирается из маркера. При ошибке
+    /// обновление откатывается, а прежняя очередь восстанавливается из backup.
+    /// </summary>
+    public static void RemovePending(string engineDirectory, string relativePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(engineDirectory);
+        ArgumentException.ThrowIfNullOrWhiteSpace(relativePath);
+
+        var normalized = relativePath.Trim();
+        if (!IsSafeRelativePath(engineDirectory, normalized))
+            throw new ArgumentException($"Путь выходит за пределы каталога движка: {normalized}", nameof(relativePath));
+
+        var markerPath = Path.Combine(engineDirectory, MarkerFileName);
+        var markerExists = File.Exists(markerPath);
+        List<string> pending = [];
+        if (markerExists)
+        {
+            pending = File.ReadAllLines(markerPath)
+                .Select(line => line.Trim())
+                .Where(line => line.Length > 0)
+                .ToList();
+        }
+
+        var staged = Path.Combine(engineDirectory, normalized) + PendingSuffix;
+
+        // Сначала убираем .new: если процесс прервётся до переписывания маркера, при следующем
+        // запуске запись без .new будет просто отброшена. Обратный порядок оставил бы осиротевший файл.
+        File.Delete(staged);
+
+        // Осиротевшую копию без записи в маркере всё равно убираем: актуальный файл уже записан.
+        if (!markerExists || !pending.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+            return;
+
+        var remaining = pending
+            .Where(path => !string.Equals(path, normalized, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (remaining.Count == 0)
+            File.Delete(markerPath);
+        else
+            File.WriteAllLines(markerPath, remaining, Encoding.UTF8);
+    }
+
     /// <summary>Удаляет маркер отложенных обновлений.</summary>
     public static void Clear(string engineDirectory)
     {

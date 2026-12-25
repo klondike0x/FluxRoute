@@ -568,7 +568,7 @@ public sealed partial class UpdaterService : IUpdaterService
         }
     }
 
-    private static StagingApplyResult ApplyStaging(string stagingDir, string engineDir, Action<string> onProgress)
+    internal static StagingApplyResult ApplyStaging(string stagingDir, string engineDir, Action<string> onProgress)
     {
         var failedFiles = new List<string>();
         var deferredFiles = new List<string>();
@@ -585,13 +585,13 @@ public sealed partial class UpdaterService : IUpdaterService
 
             try
             {
-                if (TryCopyFileWithRetry(file, destFile))
-                    continue;
-
-                // Файл заблокирован — пробуем атомарную замену через временное имя.
-                var tmp = destFile + ".upd";
-                File.Copy(file, tmp, overwrite: true);
-                File.Move(tmp, destFile, overwrite: true);
+                if (!TryCopyFileWithRetry(file, destFile))
+                {
+                    // Файл заблокирован — пробуем атомарную замену через временное имя.
+                    var tmp = destFile + ".upd";
+                    File.Copy(file, tmp, overwrite: true);
+                    File.Move(tmp, destFile, overwrite: true);
+                }
             }
             catch (IOException writeError) when (IsSharingOrLockViolation(writeError))
             {
@@ -610,6 +610,8 @@ public sealed partial class UpdaterService : IUpdaterService
                     onProgress($"⚠️ Не удалось отложить {relativePath}: {ex.Message}");
                     failedFiles.Add(relativePath);
                 }
+
+                continue;
             }
             catch (Exception writeError) when (writeError is IOException or UnauthorizedAccessException)
             {
@@ -617,6 +619,19 @@ public sealed partial class UpdaterService : IUpdaterService
                 // следующем запуске. Считаем их ошибкой применения, чтобы инициировать rollback.
                 TryDeleteFile(destFile + ".upd");
                 onProgress($"⚠️ Не удалось записать {relativePath}: {writeError.Message}");
+                failedFiles.Add(relativePath);
+                continue;
+            }
+
+            try
+            {
+                // Актуальная версия уже в engine: старая отложенная копия этого же файла больше
+                // не должна применяться при следующем запуске поверх более нового обновления.
+                PendingFileUpdates.RemovePending(engineDir, relativePath);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                onProgress($"⚠️ Не удалось снять отложенную замену {relativePath}: {ex.Message}");
                 failedFiles.Add(relativePath);
             }
         }
