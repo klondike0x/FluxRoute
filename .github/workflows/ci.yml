@@ -24,6 +24,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      - name: Test release notes generator
+        run: python ./.github/scripts/test_release_notes.py
+
       - name: Set up .NET 10
         uses: actions/setup-dotnet@v5
         with:

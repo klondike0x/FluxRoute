@@ -218,18 +218,13 @@ jobs:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
-          {
-            echo "## FluxRoute $RELEASE_TAG"
-            echo
-            echo "Официальный релиз FluxRoute $RELEASE_VERSION. Артефакты собраны из подписанного Git-тега и опубликованы как immutable release."
-            echo
-            echo "Файлы: FluxRoute-$RELEASE_TAG-portable.zip, FluxRoute-v$RELEASE_VERSION-installer.exe, SHA256SUMS.txt, SHA256SUMS.txt.asc, GPG-by-klondike0x.asc"
-            echo
-            echo "Проверка: gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt; sha256sum -c SHA256SUMS.txt; gh release verify $RELEASE_TAG"
-            echo
-            echo "GPG fingerprint: 4001 5491 B3A6 3D77 7855 FEC0 8DA8 2B54 BDED 31AE."
-            echo "GitHub Actions provenance attestation опубликована для Installer, Portable и SHA256SUMS.txt."
-          } > RELEASE_NOTES.md
+          release_date="$(TZ=Europe/Moscow date +%d.%m.%Y)"
+          python3 ./.github/scripts/release_notes.py \
+            --version "$RELEASE_VERSION" \
+            --tag "$RELEASE_TAG" \
+            --release-date "$release_date" \
+            --changelog-dir changelog \
+            --output RELEASE_NOTES.md
       - name: Refuse to modify an existing release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
