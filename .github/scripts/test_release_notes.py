@@ -17,7 +17,9 @@ NAVIGATION = (
     "[Все версии](CHANGELOG.md) · "
     "[PR #107](https://github.com/klondike0x/FluxRoute/pull/107)"
 )
-BODY = """## 🛡 Стабильность защиты
+BODY = """Краткий итог релиза.
+
+## 🛡 Стабильность защиты
 
 - **Перезапуск ждёт остановки старого движка.** Новый профиль не стартует раньше времени.
 
@@ -37,40 +39,34 @@ class ReleaseNotesTests(unittest.TestCase):
     def write_finalized(self, header: str = FINALIZED_HEADER) -> None:
         self.store_journal(f"{header}\n\n{NAVIGATION}\n\n{BODY}")
 
-    def build(self, release_date: str = "26.12.2026") -> str:
+    def build(self) -> str:
         if self.journal_text is None:
-            return build_release_notes(Path("missing"), VERSION, TAG, release_date)
+            return build_release_notes(Path("missing"), VERSION, TAG)
         with (
             patch.object(Path, "is_file", return_value=True),
             patch.object(Path, "read_text", return_value=self.journal_text),
         ):
-            return build_release_notes(Path("changelog"), VERSION, TAG, release_date)
+            return build_release_notes(Path("changelog"), VERSION, TAG)
 
-    def test_embeds_finalized_journal_with_actual_date_and_verification_footer(self) -> None:
+    def test_returns_finalized_journal_text_without_generated_wrapper(self) -> None:
         self.write_finalized()
 
         notes = self.build()
 
-        self.assertTrue(notes.startswith("## FluxRoute v1.7.2 — 26.12.2026\n\n"))
-        self.assertIn(BODY.rstrip(), notes)
+        self.assertEqual(notes, BODY.rstrip() + "\n")
+        self.assertTrue(notes.startswith("Краткий итог релиза.\n\n## "))
+        self.assertNotIn("## FluxRoute v1.7.2", notes)
+        self.assertNotIn("Официальный релиз FluxRoute", notes)
+        self.assertNotIn("## 📦 Артефакты и проверка", notes)
         self.assertNotIn(NAVIGATION, notes)
         self.assertNotIn("в разработке", notes.casefold())
-        self.assertIn("Официальный релиз FluxRoute v1.7.2.", notes)
-        self.assertIn("## 📦 Артефакты и проверка", notes)
-        self.assertIn("`FluxRoute-v1.7.2-portable.zip`", notes)
-        self.assertIn("`FluxRoute-v1.7.2-installer.exe`", notes)
-        self.assertIn("gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt", notes)
-        self.assertIn("sha256sum -c SHA256SUMS.txt", notes)
-        self.assertIn("gh release verify v1.7.2", notes)
-        self.assertIn("4001 5491 B3A6 3D77 7855 FEC0 8DA8 2B54 BDED 31AE", notes)
-        self.assertTrue(notes.endswith("Portable и SHA256SUMS.txt.\n"))
 
     def test_accepts_windows_line_endings_and_journal_without_navigation(self) -> None:
         self.store_journal(f"{FINALIZED_HEADER}\r\n\r\n{BODY}".replace("\n", "\r\n"))
 
         notes = self.build()
 
-        self.assertIn(BODY.rstrip(), notes)
+        self.assertEqual(notes, BODY.rstrip() + "\n")
         self.assertNotIn("\r", notes)
 
     def test_rejects_journal_still_in_development(self) -> None:
@@ -105,24 +101,24 @@ class ReleaseNotesTests(unittest.TestCase):
 
     def test_rejects_tag_mismatch(self) -> None:
         with self.assertRaisesRegex(ReleaseNotesError, "не соответствует версии"):
-            build_release_notes(Path("changelog"), VERSION, "v1.7.3", "26.12.2026")
+            build_release_notes(Path("changelog"), VERSION, "v1.7.3")
 
-    def test_rejects_invalid_source_or_release_date(self) -> None:
+    def test_rejects_invalid_source_header_date(self) -> None:
         cases = [
-            ("# FluxRoute v1.7.2 — 31.02.2026", "26.12.2026", "некорректная дата"),
-            ("# FluxRoute v1.7.2 — 25.12.26", "26.12.2026", "финализированного заголовка"),
-            ("# FluxRoute 1.7.2 — 25.12.2026", "26.12.2026", "финализированного заголовка"),
-            (FINALIZED_HEADER, "2026-12-26", "ожидается дата в формате"),
+            ("# FluxRoute v1.7.2 — 31.02.2026", "некорректная дата"),
+            ("# FluxRoute v1.7.2 — 25.12.26", "финализированного заголовка"),
+            ("# FluxRoute 1.7.2 — 25.12.2026", "финализированного заголовка"),
+            ("# FluxRoute v1.7.2 — 2026-12-25", "финализированного заголовка"),
         ]
-        for header, release_date, expected in cases:
-            with self.subTest(header=header, release_date=release_date):
+        for header, expected in cases:
+            with self.subTest(header=header):
                 self.write_finalized(header)
                 with self.assertRaisesRegex(ReleaseNotesError, expected):
-                    self.build(release_date)
+                    self.build()
 
     def test_rejects_non_semver_version(self) -> None:
         with self.assertRaisesRegex(ReleaseNotesError, "Некорректная версия"):
-            build_release_notes(Path("changelog"), "1.7", "v1.7", "26.12.2026")
+            build_release_notes(Path("changelog"), "1.7", "v1.7")
 
 
 if __name__ == "__main__":

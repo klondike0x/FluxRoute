@@ -218,11 +218,9 @@ jobs:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
-          release_date="$(TZ=Europe/Moscow date +%d.%m.%Y)"
           python3 ./.github/scripts/release_notes.py \
             --version "$RELEASE_VERSION" \
             --tag "$RELEASE_TAG" \
-            --release-date "$release_date" \
             --changelog-dir changelog \
             --output RELEASE_NOTES.md
       - name: Refuse to modify an existing release

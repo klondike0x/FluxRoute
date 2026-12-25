@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Собирает текст GitHub Release из финализированного журнала версии."""
+"""Готовит текст GitHub Release из финализированного журнала версии."""
 
 from __future__ import annotations
 
@@ -13,8 +13,6 @@ from typing import Sequence
 
 DATE_FORMAT = "%d.%m.%Y"
 DATE_PATTERN = r"\d{2}\.\d{2}\.\d{4}"
-GPG_FINGERPRINT = "4001 5491 B3A6 3D77 7855 FEC0 8DA8 2B54 BDED 31AE"
-
 _VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 _DATE_RE = re.compile(rf"^{DATE_PATTERN}$")
 _HEADER_RE = re.compile(
@@ -40,18 +38,14 @@ def _validate_date(value: str, description: str) -> None:
         raise ReleaseNotesError(f"{description}: некорректная дата {value!r}.")
 
 
-def build_release_notes(
-    changelog_dir: Path, version: str, tag: str, release_date: str
-) -> str:
-    """Проверяет changelog/<version>.md и возвращает готовые release notes."""
+def build_release_notes(changelog_dir: Path, version: str, tag: str) -> str:
+    """Проверяет журнал и возвращает его текст без H1 и служебной навигации."""
     if not _VERSION_RE.fullmatch(version):
         raise ReleaseNotesError(f"Некорректная версия релиза {version!r}.")
     if tag != f"v{version}":
         raise ReleaseNotesError(
             f"Тег {tag!r} не соответствует версии {version!r}: ожидается v{version}."
         )
-    _validate_date(release_date, "Фактическая дата публикации")
-
     source = Path(changelog_dir) / f"{version}.md"
     if not source.is_file():
         raise ReleaseNotesError(
@@ -102,38 +96,9 @@ def build_release_notes(
         raise ReleaseNotesError(
             f"Журнал {source} пуст: после заголовка нет разделов изменений."
         )
-    body = "\n".join(body_lines)
-
-    notes = [
-        f"## FluxRoute {tag} — {release_date}",
-        "",
-        body,
-        "",
-        "---",
-        "",
-        "## 📦 Артефакты и проверка",
-        "",
-        f"Официальный релиз FluxRoute {tag}. Артефакты собраны из подписанного "
-        "Git-тега и опубликованы как immutable release.",
-        "",
-        f"**Файлы:** `FluxRoute-{tag}-portable.zip`, `FluxRoute-{tag}-installer.exe`, "
-        "`SHA256SUMS.txt`, `SHA256SUMS.txt.asc`, `GPG-by-klondike0x.asc`.",
-        "",
-        "**Проверка:**",
-        "",
-        "```sh",
-        "gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt",
-        "sha256sum -c SHA256SUMS.txt",
-        f"gh release verify {tag}",
-        "```",
-        "",
-        f"**GPG fingerprint:** `{GPG_FINGERPRINT}`.",
-        "",
-        "GitHub Actions provenance attestation опубликована для Installer, "
-        "Portable и SHA256SUMS.txt.",
-        "",
-    ]
-    return "\n".join(notes)
+    # Заголовок версии остаётся в журнале, а не дублируется в описании релиза.
+    # Название GitHub Release задаёт тег; публикуем ровно текст итогов релиза.
+    return "\n".join(body_lines) + "\n"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -142,11 +107,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--version", required=True, help="Версия из csproj, например 1.7.2.")
     parser.add_argument("--tag", required=True, help="Релизный тег, например v1.7.2.")
-    parser.add_argument(
-        "--release-date",
-        required=True,
-        help="Фактическая дата публикации в формате ДД.ММ.ГГГГ.",
-    )
     parser.add_argument(
         "--changelog-dir",
         type=Path,
@@ -161,9 +121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        notes = build_release_notes(
-            args.changelog_dir, args.version, args.tag, args.release_date
-        )
+        notes = build_release_notes(args.changelog_dir, args.version, args.tag)
     except ReleaseNotesError as exc:
         print(f"Ошибка подготовки release notes: {exc}", file=sys.stderr)
         return 1
