@@ -37,10 +37,33 @@ Third-Party Components:
    Licensed under MIT License
 
 ==================================================
+Contributed Modules (Retained Copyright by Contributors):
+==================================================
+
+The following modules were contributed via pull request #19
+("ai интеграция") by mx57 (git identity: Ouroboros),
+merged on 18 May 2026 (commit 3b3ada1).
+Copyright (C) 2026 mx57.
+Licensed to FluxRoute under GNU General Public License v3.0-or-later
+per GitHub's Terms of Service (Section D.6).
+The contributor retains copyright in their own code.
+
+FluxRoute.AI/ — AI strategy engine, including:
+  - FluxRoute.AI/Services/AiOrchestratorService.cs
+  - FluxRoute.AI/Services/BanditSelector.cs (Thompson sampling)
+  - FluxRoute.AI/Services/StrategyEvolver.cs (genetic evolution)
+  - FluxRoute.AI/Services/NetworkFingerprintProvider.cs
+  - FluxRoute.AI/Math/WilsonScore.cs
+  - FluxRoute.AI/Services/StrategyGenomeValidator.cs
+  - and other files under FluxRoute.AI/
+Integration changes in FluxRoute/ViewModels and FluxRoute/Views
+(wiring of the AI module into the application orchestrator)
+are modifications of pre-existing klondike0x code.
+
+==================================================
 GitHub Actions Workflows:
 ==================================================
 
 The .github/workflows directory contains configuration files
 used for automated builds and releases.
-Copyright (C) 2026 klondike0x
-All rights reserved.
+Licensed under GNU General Public License v3.0-or-later, as part of this program.

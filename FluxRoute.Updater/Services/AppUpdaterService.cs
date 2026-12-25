@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 
+using FluxRoute.Core.Services;
 namespace FluxRoute.Updater.Services;
 
 /// <summary>Информация о доступном обновлении самого приложения FluxRoute.</summary>
@@ -61,9 +62,20 @@ public class AppUpdaterService : IAppUpdaterService
     private (AppUpdateInfo? update, string? error) _cachedResult;
     private DateTime _cacheExpiresAt = DateTime.MinValue;
 
-    public AppUpdaterService(IHttpClientFactory httpClientFactory)
+    private readonly ISignatureVerifier _signatureVerifier;
+    private readonly Func<string> _getPublicKeyPath;
+
+    public AppUpdaterService(
+        IHttpClientFactory httpClientFactory,
+        ISignatureVerifier? signatureVerifier = null,
+        Func<string>? getPublicKeyPath = null)
     {
         _httpClientFactory = httpClientFactory;
+
+        // ═══ Ревью 3: подпись манифеста релиза проверяется, когда это возможно (gpg + ключ + .asc). ═══
+        _signatureVerifier = signatureVerifier ?? new GpgSignatureVerifier();
+        _getPublicKeyPath = getPublicKeyPath
+            ?? (() => Path.Combine(AppContext.BaseDirectory, UpdateSignaturePolicy.PublicKeyFileName));
     }
 
     /// <summary>Fallback для дизайнера / тестов.</summary>
@@ -116,7 +128,8 @@ public class AppUpdaterService : IAppUpdaterService
         {
             using var http = _httpClientFactory.CreateClient(HttpClientNames.AppUpdater);
             http.DefaultRequestHeaders.Add("Accept", "application/vnd.github+json");
-            http.DefaultRequestHeaders.Add("User-Agent", "FluxRoute/1.5.3");
+            // Версия берётся из сборки: зашитая строка устаревала при каждом релизе (ревью 2).
+            http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $"FluxRoute/{GetCurrentVersion()}");
 
             // Если задан токен через переменную окружения — используем (увеличивает лимит с 60 до 5000/ч)
             var token = Environment.GetEnvironmentVariable("GH_TOKEN")
@@ -383,6 +396,182 @@ public class AppUpdaterService : IAppUpdaterService
         return string.Format(InstallerDownloadUrlTemplate, tagName);
     }
 
+    /// <summary>
+    /// Проверяет GPG-подпись манифеста релиза, если в окружении есть gpg и ключ релизов;
+    /// иначе установка продолжается с проверкой хеша и предупреждением (ревью 3).
+    /// </summary>
+    /// <summary>
+    /// Проверяет GPG-подпись <b>того же</b> файла манифеста, по которому сверялся пакет.
+    /// Если gpg и публичный ключ релизов есть — подпись обязательна (ревью 4).
+    /// </summary>
+    /// <param name="manifestPath">Путь к уже скачанному манифесту (использован для проверки хеша).</param>
+    /// <param name="tagName">Тег релиза для адреса файла подписи.</param>
+    /// <param name="onProgress">Сообщения в журнал.</param>
+    /// <param name="ct">Токен отмены.</param>
+    private async Task<SignatureVerificationResult> VerifyManifestSignatureAsync(
+        string manifestPath,
+        string tagName,
+        Action<string> onProgress,
+        CancellationToken ct)
+    {
+        var gpgPath = _signatureVerifier.GpgPath;
+        var publicKeyPath = _getPublicKeyPath();
+
+        if (!UpdateSignaturePolicy.IsVerificationAvailable(gpgPath, publicKeyPath)
+            || !await _signatureVerifier.IsUsableAsync(ct).ConfigureAwait(false))
+        {
+            var skipped = UpdateSignaturePolicy.DecideSignatureUnavailable(
+                verificationAvailable: false,
+                details: null);
+            onProgress($"⚠️ {skipped.Reason}");
+            return skipped;
+        }
+
+        var signaturePath = Path.Combine(Path.GetDirectoryName(manifestPath) ?? Path.GetTempPath(), UpdateSignaturePolicy.SignatureFileName);
+
+        try
+        {
+            using var http = _httpClientFactory.CreateClient(HttpClientNames.AppUpdater);
+            var signatureUrl = UpdateSignaturePolicy.BuildSignatureUrl(tagName);
+            var bytes = await http.GetByteArrayAsync(signatureUrl, ct).ConfigureAwait(false);
+            await File.WriteAllBytesAsync(signaturePath, bytes, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            TryDeleteFile(signaturePath);
+            var failed = UpdateSignaturePolicy.DecideSignatureUnavailable(verificationAvailable: true, details: ex.Message);
+            onProgress($"❌ {failed.Reason}");
+            return failed;
+        }
+
+        try
+        {
+            var result = await _signatureVerifier
+                .VerifyAsync(manifestPath, signaturePath, publicKeyPath, ct)
+                .ConfigureAwait(false);
+
+            onProgress(result.Verified
+                ? "🔏 Подпись манифеста релиза подтверждена GPG-ключом (проверен тот же файл манифеста, что и хеш пакета)"
+                : $"⚠️ {result.Reason}");
+
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return UpdateSignaturePolicy.Decide(
+                verificationPossible: true,
+                signatureVerified: false,
+                details: ex.Message);
+        }
+        finally
+        {
+            TryDeleteFile(signaturePath);
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceInformation($"AppUpdater: не удалось удалить {path}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Проверяет скачанный артефакт по опубликованному манифесту релиза (SHA256SUMS.txt).
+    /// ═══ v1.7.2 (ревью): раньше хеш только печатался в журнал. Теперь несовпадение или отсутствие
+    /// манифеста означает отказ от установки — обновление не применяется.
+    /// </summary>
+    internal async Task<(bool ok, string? error)> VerifyArtifactIntegrityAsync(
+        AppUpdateInfo update,
+        string artifactFileName,
+        string actualHash,
+        Action<string> onProgress,
+        CancellationToken ct)
+    {
+        var tagName = string.IsNullOrWhiteSpace(update.TagName) ? $"v{update.Version}" : update.TagName.Trim();
+        var manifestUrl = UpdateIntegrityPolicy.BuildManifestUrl(tagName);
+
+        // ═══ Ревью 4–5: манифест скачивается ОДИН раз в приватный уникальный каталог, и хеш пакета,
+        // и GPG-подпись проверяются по одному и тому же файлу; после проверки подписи хеш манифеста
+        // перепроверяется, поэтому подмена файла в промежутке обнаруживается (TOCTOU). ═══
+        using var workspace = new UpdateManifestWorkspace
+        {
+        };
+        var manifestPath = workspace.ManifestPath;
+
+        try
+        {
+            onProgress("🔎 Сверяем хеш пакета с SHA256SUMS.txt релиза...");
+            using var http = _httpClientFactory.CreateClient(HttpClientNames.AppUpdater);
+            var content = await http.GetStringAsync(manifestUrl, ct).ConfigureAwait(false);
+            await File.WriteAllTextAsync(manifestPath, content, ct).ConfigureAwait(false);
+
+            var manifest = UpdateManifest.Parse(content);
+            if (manifest is null)
+            {
+                return (false,
+                    "Манифест целостности релиза пуст или не разобран — обновление не применено. "
+                    + "Скачайте релиз вручную со страницы Releases.");
+            }
+
+            if (!manifest.Verify(artifactFileName, actualHash, out var reason))
+            {
+                return (false,
+                    $"Проверка целостности обновления не пройдена: {reason}. Обновление не применено — "
+                    + "скачайте релиз вручную со страницы Releases.");
+            }
+
+            onProgress("✅ Хеш пакета совпал с SHA256SUMS.txt релиза");
+
+            var manifestHashBefore = UpdateIntegrityPolicy.ComputeFileHash(manifestPath);
+
+            // Подпись проверяется по ЭТОМУ ЖЕ файлу манифеста.
+            var signature = await VerifyManifestSignatureAsync(manifestPath, tagName, onProgress, ct)
+                .ConfigureAwait(false);
+            if (!signature.AllowsInstallation)
+                return (false, signature.Reason);
+
+            // ═══ Ревью 5, 13: тот же ли манифест остался после проверки подписи. Проверка выполняется
+            // ВСЕГДА, в том числе в режиме «только SHA-256» (без GPG): иначе манифест можно было бы
+            // подменить между проверкой и установкой, и доверие опиралось бы лишь на скачанный хеш. ═══
+            if (!string.Equals(
+                    manifestHashBefore,
+                    UpdateIntegrityPolicy.ComputeFileHash(manifestPath),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return (false,
+                    "Манифест релиза изменился во время проверки подписи — обновление не применено. "
+                    + "Скачайте релиз вручную со страницы Releases.");
+            }
+
+            return (true, null);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return (false,
+                $"Не удалось проверить целостность обновления ({ex.Message}) — обновление не применено. "
+                + "Скачайте релиз вручную со страницы Releases.");
+        }
+    }
+
     private static string NormalizeDirectoryPath(string path)
     {
         return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
@@ -439,6 +628,17 @@ public class AppUpdaterService : IAppUpdaterService
 
             var hash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(tempArtifact, ct)));
             onProgress($"🔒 SHA-256: {hash}");
+
+            // ═══ v1.7.2 (ревью): доверенный хеш из манифеста релиза обязателен для установки ═══
+            var artifactFileName = Path.GetFileName(new Uri(downloadUrl).AbsolutePath);
+            var integrity = await VerifyArtifactIntegrityAsync(update, artifactFileName, hash, onProgress, ct)
+                .ConfigureAwait(false);
+            if (!integrity.ok)
+            {
+                TryDeleteArtifacts(batPath, tempZip, tempDir);
+                return (false, integrity.error);
+            }
+
             onProgress("✅ Загрузка завершена");
 
             if (installerInstallation)
@@ -447,6 +647,12 @@ public class AppUpdaterService : IAppUpdaterService
                 // и не затронет пользовательские файлы, которых нет в publish/.
                 var installerPid = Process.GetCurrentProcess().Id;
                 var installerExePath = Path.Combine(exeDir, Path.GetFileName(exePath));
+
+                // ═══ Ревью 4: BAT завершает только процессы нашего движка (по каталогу установки)
+                // и не останавливает общую службу драйвера WinDivert. ═══
+                var engineDirectory = OwnedProcessPolicy.GetEngineDirectory(exeDir);
+                var ownedKillCommand = OwnedProcessPolicy.BuildOwnedKillPowerShellCommand(engineDirectory);
+                var ownedRunningCheck = OwnedProcessPolicy.BuildOwnedRunningCheckPowerShellCommand(engineDirectory);
                 var installerBat = $"""
                     @echo off
                     chcp 65001 > nul
@@ -457,43 +663,24 @@ public class AppUpdaterService : IAppUpdaterService
                         timeout /t 1 /nobreak > nul
                         goto waitloop
                     )
-                    echo [FluxRoute Updater] Завершаем дочерние процессы перед установкой...
-                    taskkill /IM winws.exe /F > nul 2>&1
-                    taskkill /IM winws2.exe /F > nul 2>&1
-                    taskkill /IM WinDivert.exe /F > nul 2>&1
-                    net stop WinDivert > nul 2>&1
-                    echo [FluxRoute Updater] Ожидаем освобождения winws.exe, winws2.exe и WinDivert...
+                    echo [FluxRoute Updater] Завершаем только свои процессы движка (%~dp0engine), не трогая другие программы...
+                    powershell -NoProfile -ExecutionPolicy Bypass -Command "{ownedKillCommand}"
+                    echo [FluxRoute Updater] Ожидаем завершения своих процессов движка...
                     set /a wait_winws_count=0
                     :wait_winws_after_installer
-                    set "winws_running="
-                    tasklist /FI "IMAGENAME eq winws.exe" | find /I "winws.exe" > nul
-                    if not errorlevel 1 set "winws_running=1"
-                    tasklist /FI "IMAGENAME eq winws2.exe" | find /I "winws2.exe" > nul
-                    if not errorlevel 1 set "winws_running=1"
-                    if not defined winws_running goto wait_windivert_after_installer
+                    powershell -NoProfile -ExecutionPolicy Bypass -Command "{ownedRunningCheck}"
+                    if not errorlevel 1 goto engines_stopped_after_installer
                     set /a wait_winws_count+=1
                     if %wait_winws_count% GEQ 30 goto update_abort_after_installer
                     timeout /t 1 /nobreak > nul
                     goto wait_winws_after_installer
 
-                    :wait_windivert_after_installer
-                    set /a wait_windivert_count=0
-                    :wait_windivert_state_installer
-                    sc query "WinDivert" > nul 2>&1
-                    if errorlevel 1060 goto windivert_ready_after_installer
-                    sc query "WinDivert" | findstr /I /C:"STOPPED" > nul
-                    if not errorlevel 1 goto windivert_ready_after_installer
-                    set /a wait_windivert_count+=1
-                    if %wait_windivert_count% GEQ 30 goto update_abort_after_installer
-                    timeout /t 1 /nobreak > nul
-                    goto wait_windivert_state_installer
-
                     :update_abort_after_installer
-                    echo [FluxRoute Updater] Не удалось полностью остановить winws.exe, winws2.exe или WinDivert. Обновление отменено.
+                    echo [FluxRoute Updater] Свои процессы движка не завершились за 30 секунд. Обновление отменено.
                     del /F /Q "{tempInstaller}" > nul 2>&1
                     start "" "{installerExePath}"
                     exit /b 1
-                    :windivert_ready_after_installer
+                    :engines_stopped_after_installer
                     echo [FluxRoute Updater] Устанавливаем v{update.Version} через installer...
                     start "" /wait "{tempInstaller}" /SILENT /NORESTART /CLOSEAPPLICATIONS
                     if errorlevel 1 exit /b 1
@@ -526,9 +713,24 @@ public class AppUpdaterService : IAppUpdaterService
 
             // ── 3. Записываем bat-заменщик ────────────────────────────────
             var pid        = Process.GetCurrentProcess().Id;
+            // ═══ Ревью 4: только свои процессы, без глобальных taskkill и без остановки WinDivert. ═══
+            var portableEngineDirectory = OwnedProcessPolicy.GetEngineDirectory(exeDir);
+            var portableOwnedKillCommand = OwnedProcessPolicy.BuildOwnedKillPowerShellCommand(portableEngineDirectory);
+            var portableOwnedRunningCheck = OwnedProcessPolicy.BuildOwnedRunningCheckPowerShellCommand(portableEngineDirectory);
             var newExeName = Path.GetFileName(exePath);
             var newExePath = Path.Combine(exeDir, newExeName);
             var extractedSourceDir = Path.GetDirectoryName(extractedExe)!;
+            var enginePinExistsCommand = FluxRoute.Core.Services.AppUpdateCopyPolicy
+                .BuildEnginePinExistsCommand(extractedSourceDir);
+            var enginePinRobocopyCommand = FluxRoute.Core.Services.AppUpdateCopyPolicy
+                .BuildEnginePinRobocopyCommand(extractedSourceDir, exeDir);
+
+            // ═══ v1.7.2 (issue #100): аргументы копирования берём из общего правила обновления,
+            // чтобы portable и installer исключали один и тот же набор (engine/ и mods/).
+            var robocopyArguments = FluxRoute.Core.Services.AppUpdateCopyPolicy
+                .BuildRobocopyCommand(extractedSourceDir, exeDir);
+            var touchSourceCommand = FluxRoute.Core.Services.AppUpdateCopyPolicy
+                .BuildTouchSourceCommand(extractedSourceDir);
 
             var bat = $"""
                 @echo off
@@ -540,75 +742,87 @@ public class AppUpdaterService : IAppUpdaterService
                     timeout /t 1 /nobreak > nul
                     goto waitloop
                 )
-                echo [FluxRoute Updater] Завершаем дочерние процессы...
-                taskkill /IM winws.exe /F > nul 2>&1
-                taskkill /IM winws2.exe /F > nul 2>&1
-                taskkill /IM WinDivert.exe /F > nul 2>&1
-                net stop WinDivert > nul 2>&1
-                echo [FluxRoute Updater] Ожидаем освобождения winws.exe, winws2.exe и WinDivert...
+                echo [FluxRoute Updater] Завершаем только свои процессы движка (%~dp0engine), не трогая другие программы...
+                powershell -NoProfile -ExecutionPolicy Bypass -Command "{portableOwnedKillCommand}"
+                echo [FluxRoute Updater] Ожидаем завершения своих процессов движка...
                 set /a wait_winws_count=0
                 :wait_winws_after_update
-                set "winws_running="
-                tasklist /FI "IMAGENAME eq winws.exe" | find /I "winws.exe" > nul
-                if not errorlevel 1 set "winws_running=1"
-                tasklist /FI "IMAGENAME eq winws2.exe" | find /I "winws2.exe" > nul
-                if not errorlevel 1 set "winws_running=1"
-                if not defined winws_running goto wait_windivert_after_update
+                powershell -NoProfile -ExecutionPolicy Bypass -Command "{portableOwnedRunningCheck}"
+                if not errorlevel 1 goto engines_stopped_after_update
                 set /a wait_winws_count+=1
                 if %wait_winws_count% GEQ 30 goto update_abort_after_update
                 timeout /t 1 /nobreak > nul
                 goto wait_winws_after_update
 
-                :wait_windivert_after_update
-                set /a wait_windivert_count=0
-                :wait_windivert_state
-                sc query "WinDivert" > nul 2>&1
-                if errorlevel 1060 goto windivert_ready_after_update
-                sc query "WinDivert" | findstr /I /C:"STOPPED" > nul
-                if not errorlevel 1 goto windivert_ready_after_update
-                set /a wait_windivert_count+=1
-                if %wait_windivert_count% GEQ 30 goto update_abort_after_update
-                timeout /t 1 /nobreak > nul
-                goto wait_windivert_state
-
                 :update_abort_after_update
-                echo [FluxRoute Updater] Не удалось полностью остановить winws.exe, winws2.exe или WinDivert. Обновление отменено.
+                echo [FluxRoute Updater] Свои процессы движка не завершились за 30 секунд. Обновление отменено.
                 del /F /Q "{tempZip}" > nul 2>&1
                 rd /S /Q "{tempDir}" > nul 2>&1
                 start "" "{newExePath}"
                 rem Окно updater скрыто, поэтому об отказе сообщаем отдельной консолью:
                 rem иначе UI уже отрапортовал успех, а пользователь просто видит прежнюю версию.
-                start "" cmd /c "echo [FluxRoute Updater] Обновление не установлено: защита не остановилась (winws/WinDivert). Запущена прежняя версия. & timeout /t 25 /nobreak > nul"
+                start "" cmd /c "echo [FluxRoute Updater] Обновление не установлено: свои процессы движка не остановились. Запущена прежняя версия. & timeout /t 25 /nobreak > nul"
                 exit /b 1
-                :windivert_ready_after_update
+                :engines_stopped_after_update
+                {enginePinExistsCommand}
+                echo [FluxRoute Updater] Обновляем bundled pin доверия движка, сохраняя остальные файлы engine/...
+                robocopy {enginePinRobocopyCommand}
+                set "engine_pin_copy_code=%ERRORLEVEL%"
+                if %engine_pin_copy_code% GEQ 8 goto update_abort_engine_pin
+                echo [FluxRoute Updater] Обновляем время изменения файлов пакета (чтобы robocopy не пропустил их)...
+                {touchSourceCommand}
                 echo [FluxRoute Updater] Устанавливаем v{update.Version}...
-                xcopy /E /Y /I "{extractedSourceDir}\*" "{exeDir}\"
-                if errorlevel 1 (
-                    echo [FluxRoute Updater] Ошибка копирования!
+                rem ═══ v1.7.2 (issue #100): engine/ и mods/ не перезаписываем. Движок Flowseal
+                rem обновляется отдельно, а подмена engine\bin\WinDivert64.sys у ещё загруженного
+                rem драйвера ломала запуск winws.exe до перезагрузки Windows. Настройки и логи
+                rem пользователя тоже не трогаем. Тот же набор исключений использует installer
+                rem (AppUpdateCopyPolicy.PreservedDirectories), поэтому поведение совпадает.
+                robocopy {robocopyArguments}
+                set "robocopy_code=%ERRORLEVEL%"
+                rem У robocopy коды 0..7 — успех (файлы скопированы), 8 и выше — ошибка.
+                if %robocopy_code% GEQ 8 (
+                    echo [FluxRoute Updater] Ошибка копирования файлов обновления (robocopy %robocopy_code%).
                     pause
                     exit /b 1
                 )
+                if not exist "{exeDir}\engine\bin\WinDivert64.sys" (
+                    echo [FluxRoute Updater] Внимание: engine\bin\WinDivert64.sys не найден — обновите движок Flowseal в приложении.
+                    timeout /t 8 /nobreak > nul
+                )
+                echo [FluxRoute Updater] Файлы приложения обновлены (engine/ и mods/ сохранены).
                 echo [FluxRoute Updater] Очищаем временные файлы...
                 del /F /Q "{tempZip}" > nul 2>&1
                 rd /S /Q "{tempDir}" > nul 2>&1
                 echo [FluxRoute Updater] Запускаем FluxRoute v{update.Version}...
                 start "" "{newExePath}"
                 del "%~f0"
+                exit /b 0
+
+                :update_abort_engine_pin
+                echo [FluxRoute Updater] Не удалось обновить bundled pin доверия движка. Приложение не обновлено.
+                del /F /Q "{tempZip}" > nul 2>&1
+                rd /S /Q "{tempDir}" > nul 2>&1
+                start "" "{newExePath}"
+                start "" cmd /c "echo [FluxRoute Updater] Пакет не содержит доступный engine\flowseal-pin.txt или не удалось скопировать его. & timeout /t 25 /nobreak > nul"
+                exit /b 1
                 """;
 
             await File.WriteAllTextAsync(batPath, bat, System.Text.Encoding.UTF8, ct);
 
             // ── 4. Снимаем защиту и запускаем bat через ShellExecute ───────
-            // Сначала пробуем остановить движки и службу драйвера без повышения прав: обычно защиту
-            // поднимало само приложение, и замена проходит без запроса UAC. Если winws остался или
-            // жива kernel-служба WinDivert (у неё нет своего процесса — проверка только по именам
-            // процессов её не видела), BAT без прав не сможет их снять, дойдёт до ветки отмены и
-            // молча запустит прежнюю версию, хотя UI уже отрапортовал успех (Codex P1, ревью #76).
-            UpdateElevationPolicy.StopEnginesBestEffort();
+            // Сначала пробуем остановить только свои процессы движка без повышения прав. Если
+            // собственный winws остался (например, он запущен с правами администратора), BAT нужен UAC.
+            // Общую службу WinDivert не останавливаем, поэтому её состояние на решение о правах не влияет.
+            UpdateElevationPolicy.StopEnginesBestEffort(OwnedProcessPolicy.GetEngineDirectory(exeDir), onProgress);
+            var launcherEngineDirectory = OwnedProcessPolicy.GetEngineDirectory(exeDir);
+
+            var ownedEngineProcessStillRunning = UpdateElevationPolicy
+                .IsEngineProcessRunning(launcherEngineDirectory);
+
             var launch = UpdateElevationPolicy.PreparePortableLaunch(
                 batPath,
                 UpdateElevationPolicy.IsProcessElevated,
-                UpdateElevationPolicy.IsProtectionRunning);
+                () => ownedEngineProcessStillRunning);
 
             onProgress(string.Equals(launch.Verb, "runas", StringComparison.Ordinal)
                 ? "🔐 Защита запущена с правами администратора — запрашиваем права для её остановки..."

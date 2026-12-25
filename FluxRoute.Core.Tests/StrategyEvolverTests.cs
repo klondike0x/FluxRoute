@@ -61,6 +61,6 @@ public sealed class StrategyEvolverTests
         Assert.Equal(StrategyOrigin.Evolved, child!.Origin);
         Assert.False(string.IsNullOrEmpty(child.SourceBatPath));
         Assert.True(File.Exists(child.SourceBatPath));
-        Assert.True(reg.GetGenomes().Any(x => x.Id == child.Id));
+        Assert.Contains(child.Id, reg.GetGenomes().Select(x => x.Id));
     }
 }

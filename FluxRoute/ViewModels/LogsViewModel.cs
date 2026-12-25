@@ -57,6 +57,7 @@ public sealed partial class LogsViewModel : ObservableObject
         "Приложение",
         "Оркестратор",
         "ИИ",
+        "Zapret",
         "TG Proxy",
         "Обновления",
         "Сервис",
@@ -180,7 +181,7 @@ public sealed partial class LogsViewModel : ObservableObject
     private void AttachLogCollection(ObservableCollection<string> source, AppLogCategory category)
     {
         foreach (var item in source)
-            AppendUnifiedLog(DetectCategory(category, item), item);
+            AppendUnifiedLog(category, item);
 
         source.CollectionChanged += (_, e) => OnSourceLogCollectionChanged(category, e);
     }
@@ -196,7 +197,7 @@ public sealed partial class LogsViewModel : ObservableObject
             if (string.IsNullOrWhiteSpace(message))
                 continue;
 
-            AppendUnifiedLog(DetectCategory(defaultCategory, message), message);
+            AppendUnifiedLog(defaultCategory, message);
         }
     }
 
@@ -209,23 +210,21 @@ public sealed partial class LogsViewModel : ObservableObject
             return;
         }
 
-        var level = DetectLevel(message);
-        if (level == AppLogLevel.Error)
-            category = AppLogCategory.Error;
-
-        UnifiedLogEntries.Add(new AppLogEntry
-        {
-            Timestamp = DateTimeOffset.Now,
-            Category = category,
-            Level = level,
-            Message = NormalizeLogMessage(message)
-        });
+        UnifiedLogEntries.Add(CreateEntry(category, message));
 
         while (UnifiedLogEntries.Count > MaxUnifiedLogEntries)
             UnifiedLogEntries.RemoveAt(0);
 
         RefreshUnifiedLogsText();
     }
+
+    // Уровень ошибки не заменяет источник: «Zapret» и «Только ошибки» должны совмещаться.
+    internal static AppLogEntry CreateEntry(AppLogCategory source, string message) => new()
+    {
+        Category = source is AppLogCategory.Zapret or AppLogCategory.Error ? source : DetectCategory(source, message),
+        Level = source == AppLogCategory.Error ? AppLogLevel.Error : DetectLevel(message),
+        Message = NormalizeLogMessage(message)
+    };
 
     private static string NormalizeLogMessage(string message)
     {
@@ -238,14 +237,23 @@ public sealed partial class LogsViewModel : ObservableObject
             message.Contains("оркестратор", StringComparison.OrdinalIgnoreCase))
             return AppLogCategory.Orchestrator;
 
+        // ═══ v1.7.2 (issue #101): события движка zapret/winws — это отдельная категория,
+        // а не «ИИ». Проверяем их до проверок сканирования: строки про winws.exe и WinDivert
+        // встречаются и в отчётах проб, но по смыслу относятся к защите.
+        if (message.Contains("winws", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("zapret", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("WinDivert", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("Прямой запуск", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("Остановлено процессов", StringComparison.OrdinalIgnoreCase))
+            return AppLogCategory.Zapret;
+
         if (message.Contains("скан", StringComparison.OrdinalIgnoreCase) ||
             message.Contains("curl", StringComparison.OrdinalIgnoreCase) ||
             message.Contains("score", StringComparison.OrdinalIgnoreCase) ||
             message.Contains("рейтинг", StringComparison.OrdinalIgnoreCase))
             return AppLogCategory.ProfileScan;
 
-        if (message.Contains("winws", StringComparison.OrdinalIgnoreCase) ||
-            message.Contains("стратегия", StringComparison.OrdinalIgnoreCase) ||
+        if (message.Contains("стратегия", StringComparison.OrdinalIgnoreCase) ||
             message.Contains("PID", StringComparison.OrdinalIgnoreCase))
             return AppLogCategory.Process;
 
@@ -293,12 +301,7 @@ public sealed partial class LogsViewModel : ObservableObject
         if (obj is not AppLogEntry entry)
             return false;
 
-        if (LogsErrorsOnly && entry.Level != AppLogLevel.Error)
-            return false;
-
-        if (!string.IsNullOrWhiteSpace(SelectedLogCategory) &&
-            !string.Equals(SelectedLogCategory, "Все", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(entry.CategoryText, SelectedLogCategory, StringComparison.OrdinalIgnoreCase))
+        if (!MatchesCategory(entry, SelectedLogCategory, LogsErrorsOnly))
             return false;
 
         if (!string.IsNullOrWhiteSpace(LogSearchText))
@@ -309,6 +312,17 @@ public sealed partial class LogsViewModel : ObservableObject
         }
 
         return true;
+    }
+
+    internal static bool MatchesCategory(AppLogEntry entry, string? category, bool errorsOnly)
+    {
+        if (string.Equals(category, "Ошибки", StringComparison.OrdinalIgnoreCase))
+            return entry.Level == AppLogLevel.Error;
+
+        return (!errorsOnly || entry.Level == AppLogLevel.Error) &&
+            (string.IsNullOrWhiteSpace(category) ||
+             string.Equals(category, "Все", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(entry.CategoryText, category, StringComparison.OrdinalIgnoreCase));
     }
 
     private void RefreshUnifiedLogsText()

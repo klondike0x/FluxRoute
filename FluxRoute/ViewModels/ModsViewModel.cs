@@ -418,7 +418,7 @@ public sealed partial class ModsViewModel : ObservableObject
 
     private void UpdateModInCollection(ModInfo mod, ModStatus status, string? error = null)
     {
-        Application.Current.Dispatcher.Invoke(() =>
+        _ = Application.Current.Dispatcher.InvokeAsync(() =>
         {
             mod.Status = status;
             mod.ErrorMessage = error;

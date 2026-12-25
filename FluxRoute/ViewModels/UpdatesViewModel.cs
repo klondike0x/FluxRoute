@@ -27,7 +27,8 @@ public sealed partial class UpdatesViewModel : ObservableObject
     private readonly Action _refreshDiagnostics;
     private readonly Action<string> _addAppLog;
     private readonly Action<string> _addRecentLog;
-    private readonly Func<HostlistPendingEditsResult> _requestApplicationShutdown;
+    private readonly Func<Task<HostlistPendingEditsResult>> _requestApplicationShutdown;
+    private readonly Func<Task> _completeShutdownAsync;
 
     private UpdateInfo? _pendingUpdate;
     private AppUpdateInfo? _pendingAppUpdate;
@@ -61,7 +62,8 @@ public sealed partial class UpdatesViewModel : ObservableObject
         Action refreshDiagnostics,
         Action<string> addAppLog,
         Action<string> addRecentLog,
-        Func<HostlistPendingEditsResult> requestApplicationShutdown)
+        Func<Task<HostlistPendingEditsResult>> requestApplicationShutdown,
+        Func<Task>? completeShutdownAsync = null)
     {
         _updater = updater;
         _appUpdater = appUpdater;
@@ -75,6 +77,8 @@ public sealed partial class UpdatesViewModel : ObservableObject
         _addAppLog = addAppLog;
         _addRecentLog = addRecentLog;
         _requestApplicationShutdown = requestApplicationShutdown;
+        // ═══ Ревью 6: путь обновления ждёт общую операцию завершения (draining → хост → экземпляр). ═══
+        _completeShutdownAsync = completeShutdownAsync ?? (() => App.PrepareShutdownAsync());
 
         CurrentAppVersion = _appUpdater.GetCurrentVersion();
     }
@@ -98,7 +102,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
         _pendingUpdate = update;
         if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
         {
-            Application.Current.Dispatcher.Invoke(() =>
+            _ = Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 UpdateStatus = $"Доступна новая версия: {update.Version}";
 
@@ -214,7 +218,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             {
                 if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
                 {
-                    Application.Current.Dispatcher.Invoke(() =>
+                    _ = Application.Current.Dispatcher.InvokeAsync(() =>
                     {
                         UpdateStatus = msg;
                         _addAppLog(msg);
@@ -316,7 +320,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             msg =>
             {
                 if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
-                    Application.Current.Dispatcher.Invoke(() =>
+                    _ = Application.Current.Dispatcher.InvokeAsync(() =>
                     {
                         AppUpdateStatus = msg;
                         AddLog(msg);
@@ -333,7 +337,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             // содержимое лежит в каталоге восстановления, а если и копию записать не получилось —
             // сообщаем, что правки потеряны (Codex P2, ревью pullrequestreview-5191807645
             // и pullrequestreview-5191837234).
-            switch (_requestApplicationShutdown())
+            switch (await _requestApplicationShutdown().ConfigureAwait(true))
             {
                 case HostlistPendingEditsResult.PreservedToRecovery:
                     AddLog("⚠️ Правки хостлистов записать не удалось — копия в каталоге восстановления");
@@ -345,7 +349,11 @@ public sealed partial class UpdatesViewModel : ObservableObject
                     break;
             }
 
-            Application.Current?.Dispatcher.Invoke(() => Application.Current.Shutdown());
+            // ═══ Ревью 6: путь обновления ждёт ТУ ЖЕ операцию завершения, что и закрытие окна:
+            // draining TG-прокси → остановка хоста → освобождение экземпляра → закрытие приложения.
+            // Отдельный вызов PrepareShutdownAsync отсюда убран — он мог остановить хост раньше
+            // окончания draining. ═══
+            await _completeShutdownAsync().ConfigureAwait(true);
         }
         else
         {
@@ -356,6 +364,12 @@ public sealed partial class UpdatesViewModel : ObservableObject
 
     public async Task AutoDownloadEngineAsync()
     {
+        // ═══ Ревью 3: автоскачивание начинается с диалога подтверждения, поэтому без UI-потока
+        // оно невозможно и не должно выполняться: иначе блокирующее ожидание диспетчера
+        // останавливало конструктор MainViewModel (тесты, хедлесс-режим). ═══
+        if (Application.Current is null)
+            return;
+
         IsDownloadingEngine = true;
         EngineDownloadStatus = "🔍 Поиск последней версии Flowseal...";
 
@@ -366,7 +380,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             {
                 if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
                 {
-                    Application.Current.Dispatcher.Invoke(() =>
+                    _ = Application.Current.Dispatcher.InvokeAsync(() =>
                     {
                         EngineDownloadStatus = $"❌ {error ?? "Не удалось получить информацию о релизе"}";
                         _addAppLog($"❌ Flowseal: {error ?? "неизвестная ошибка"}");
@@ -379,7 +393,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             var confirmed = false;
             if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
             {
-                confirmed = Application.Current.Dispatcher.Invoke(() =>
+                confirmed = await Application.Current.Dispatcher.InvokeAsync(() =>
                     CustomDialog.Show(
                         "⬇️ Скачивание Flowseal",
                         $"Для работы FluxRoute необходим движок Flowseal (v{update.Version}).\n\n" +
@@ -395,7 +409,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
             {
                 if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
                 {
-                    Application.Current.Dispatcher.Invoke(() =>
+                    _ = Application.Current.Dispatcher.InvokeAsync(() =>
                     {
                         EngineDownloadStatus = "⏹ Скачивание отменено пользователем";
                         _addAppLog("⏹ Пользователь отменил скачивание Flowseal");
@@ -408,9 +422,9 @@ public sealed partial class UpdatesViewModel : ObservableObject
             var success = await _updater.InstallUpdateAsync(EngineDir, update,
                 msg =>
                 {
-                    if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
+                    if (Application.Current is not null && !Application.Current.Dispatcher.HasShutdownStarted)
                     {
-                        Application.Current.Dispatcher.Invoke(() =>
+                        _ = Application.Current.Dispatcher.InvokeAsync(() =>
                         {
                             EngineDownloadStatus = msg;
                             _addAppLog(msg);
@@ -420,7 +434,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
 
             if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
             {
-                Application.Current.Dispatcher.Invoke(() =>
+                _ = Application.Current.Dispatcher.InvokeAsync(() =>
                 {
                     if (success)
                     {
@@ -444,7 +458,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
         {
             if (Application.Current != null && !Application.Current.Dispatcher.HasShutdownStarted)
             {
-                Application.Current.Dispatcher.Invoke(() =>
+                _ = Application.Current.Dispatcher.InvokeAsync(() =>
                 {
                     EngineDownloadStatus = $"❌ Ошибка: {ex.Message}";
                     _addAppLog($"❌ Автоскачивание Flowseal: {ex.Message}");

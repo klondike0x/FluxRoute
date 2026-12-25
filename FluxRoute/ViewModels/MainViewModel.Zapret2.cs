@@ -97,6 +97,31 @@ public partial class MainViewModel
         await RefreshZapret2StatusAsync().ConfigureAwait(true);
     }
 
+    /// <summary>
+    /// Останавливает zapret2 (winws2) при завершении приложения — шаг production-последовательности
+    /// (ревью 14). Убирает флаг «остановлено пользователем»: приложение завершается, а не пользователь
+    /// отключает защиту вручную.
+    /// </summary>
+    internal async Task StopZapret2ForShutdownAsync()
+    {
+        if (_zapret2StatusService is null)
+            return;
+
+        var snapshot = _zapret2StatusService.Current;
+        if (!snapshot.Winws2Running && !IsZapret2Selected)
+            return;
+
+        try
+        {
+            var result = await _zapret2StatusService.StopAsync(CancellationToken.None).ConfigureAwait(true);
+            AddZapret2Log(result.Message);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AddZapret2Log($"⚠️ Ошибка остановки zapret2 при выходе: {ex.Message}");
+        }
+    }
+
     private async Task StopZapret2Async()
     {
         if (_zapret2StatusService is null)
@@ -235,6 +260,22 @@ public partial class MainViewModel
         var engine = GetZapret2EngineDirectory();
         return Path.Combine(engine, "bin", "winws2.exe");
     }
+
+    /// <summary>
+    /// Работает ли СВОЙ zapret2 (winws2). Принадлежность определяется по пути исполняемого файла со
+    /// строгой границей каталога и без <c>MainModule</c> (ревью 16): чужой <c>winws2</c> не удерживает
+    /// единственный экземпляр, а процесс с недоступным путём считается «возможно своим».
+    /// </summary>
+    internal bool IsZapret2Running =>
+        OwnedProcessPolicy.CheckOwnership(GetZapret2EngineDirectories(), "winws2").MayBeOwned;
+
+    /// <summary>Каталоги движка zapret2 (engine2, engine/zapret2, engine).</summary>
+    private IReadOnlyList<string> GetZapret2EngineDirectories() =>
+    [
+        Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine2"),
+        Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine", "zapret2"),
+        Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine")
+    ];
 
     private string GetZapret2EngineDirectory()
     {

@@ -1,0 +1,74 @@
+name: GPG real crypto
+
+# Ревью 6: настоящая криптографическая проверка подписи манифеста выполняется отдельным job'ом
+# с установленным GnuPG и обязательным флагом GPG_REQUIRE_REAL_CRYPTO=1 — там тест не может
+# «тихо пройти»: если криптография недоступна, он падает.
+on:
+  push:
+    branches:
+      - main
+      - master
+      - nightly
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gpg-verify:
+    name: Real GPG signature verification
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Locate GnuPG on the Windows runner
+        shell: pwsh
+        run: |
+          # Порядок как в GpgSignatureVerifier.FindGpgPath, затем GnuPG из Git for Windows.
+          $candidates = @(
+            "$env:ProgramFiles\GnuPG\bin\gpg.exe"
+            "${env:ProgramFiles(x86)}\GnuPG\bin\gpg.exe"
+            (Get-Command gpg.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+            "$env:ProgramFiles\Git\usr\bin\gpg.exe"
+          )
+          $gpg = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $gpg) { throw 'GnuPG не найден на runner, включая Git for Windows.' }
+          Write-Host "GnuPG: $gpg"
+          & $gpg --version
+          if ($LASTEXITCODE -ne 0) { throw 'Не удалось запустить GnuPG.' }
+          Split-Path -Parent $gpg | Add-Content -LiteralPath $env:GITHUB_PATH -Encoding utf8
+
+      - name: Restore and build
+        run: |
+          dotnet restore FluxRoute.slnx --force
+          dotnet build FluxRoute.slnx -c Debug --no-incremental -v q
+
+      - name: Real GPG crypto test (must actually run)
+        env:
+          GPG_REQUIRE_REAL_CRYPTO: '1'
+        shell: pwsh
+        run: |
+          $test = 'GpgVerifier_VerifiesRealSignature_WhenGpgIsInstalled'
+          dotnet test FluxRoute.Core.Tests/FluxRoute.Core.Tests.csproj -c Debug --no-build --nologo `
+            --filter "FullyQualifiedName~$test" `
+            --results-directory "$env:RUNNER_TEMP" --logger 'trx;LogFileName=real-gpg.trx' `
+            --logger "console;verbosity=detailed"
+          if ($LASTEXITCODE -ne 0) { throw "Реальная проверка GPG-подписи не прошла (exit $LASTEXITCODE)." }
+          # VSTest может вернуть 0, даже если фильтр не выбрал ни одного теста.
+          [xml]$report = Get-Content -LiteralPath "$env:RUNNER_TEMP\real-gpg.trx" -Raw
+          $passed = @($report.TestRun.Results.UnitTestResult | Where-Object {
+            $_.testName -like "*.$test" -and $_.outcome -eq 'Passed'
+          })
+          if ($passed.Count -ne 1) { throw "Ожидался один успешно выполненный тест $test." }

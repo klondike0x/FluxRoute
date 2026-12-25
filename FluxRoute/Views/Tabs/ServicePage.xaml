@@ -322,15 +322,15 @@
                 <Border Background="#101823" BorderBrush="#1E4A75" BorderThickness="1"
                         CornerRadius="8" Padding="12,10" Margin="0,0,0,10">
                     <StackPanel>
-                                                <StackPanel Orientation="Horizontal">
+                        <!-- ═══ v1.7.2 (issue #102): у блока восстановления было три описания одного
+                             и того же — текст под заголовком, всплывающая подсказка кнопки «?» и диалог
+                             по нажатию. Оставляем одно: подробную справку по кнопке «?». ═══ -->
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                             <TextBlock Style="{StaticResource SecH}" Text="ВОССТАНОВЛЕНИЕ ЗАЩИТЫ" Margin="0" VerticalAlignment="Center" />
                             <Button Content="?" Style="{StaticResource ActionBtnAccent}" Width="22" Height="22" Padding="0" FontSize="11"
-                                    Margin="8,0,0,0" ToolTip="Обычное восстановление перезапускает стратегию. Полное дополнительно очищает службу zapret. WinDivert освобождается отдельной кнопкой."
+                                    Margin="8,0,0,0"
                                     Tag="Recovery" Click="HelpButton_Click" AutomationProperties.Name="Справка по восстановлению защиты" />
                         </StackPanel>
-                        <TextBlock FontFamily="Segoe UI" FontSize="11" Foreground="#8B949E"
-                                   TextWrapping="Wrap" Margin="0,2,0,8"
-                                   Text="Обычное восстановление просто перезапускает стратегию. Полное дополнительно очищает службу zapret. WinDivert очищается отдельной кнопкой." />
                         <StackPanel Orientation="Horizontal">
                             <Button Content="🛠 Восстановить защиту" Style="{StaticResource ActionBtnAccent}"
                                     Command="{Binding RepairProtectionCommand}"

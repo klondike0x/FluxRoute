@@ -10,20 +10,20 @@ using System.Text;
 
 namespace FluxRoute.Services;
 
-/// <summary>Small WebSocket-over-TLS transport used by the embedded proxy.</summary>
+/// <summary>WebSocket transport with TLS by default and explicit cleartext for CF only.</summary>
 internal sealed class TgWsSocket : IAsyncDisposable
 {
     private const int MaxHeaderBytes = 16 * 1024;
     private const ulong MaxFrameBytes = 16 * 1024 * 1024;
     private readonly TcpClient _tcp;
-    private readonly SslStream _tls;
+    private readonly Stream _stream;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private bool _closed;
 
-    private TgWsSocket(TcpClient tcp, SslStream tls)
+    private TgWsSocket(TcpClient tcp, Stream tls)
     {
         _tcp = tcp;
-        _tls = tls;
+        _stream = tls;
     }
 
     internal static async Task<TgWsSocket> ConnectAsync(
@@ -34,7 +34,7 @@ internal sealed class TgWsSocket : IAsyncDisposable
         int bufferSize,
         bool preferIPv4,
         TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, int port, bool useTls)
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(timeout);
@@ -44,10 +44,20 @@ internal sealed class TgWsSocket : IAsyncDisposable
         tcp.NoDelay = true;
         tcp.ReceiveBufferSize = bufferSize;
         tcp.SendBufferSize = bufferSize;
+        string stage = "TCP";
+        SslStream? tls = null;
         try
         {
-            await tcp.ConnectAsync(targetHost, 443, ct);
-            var tls = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
+            await tcp.ConnectAsync(targetHost, port, ct);
+            if (!useTls)
+            {
+                stage = "WebSocket upgrade";
+                var plain = new TgWsSocket(tcp, tcp.GetStream());
+                await plain.HandshakeAsync(hostHeader, path, ct);
+                return plain;
+            }
+            stage = "TLS";
+            tls = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
             await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
                 TargetHost = sniHost,
@@ -60,14 +70,27 @@ internal sealed class TgWsSocket : IAsyncDisposable
             }, ct);
 
             var socket = new TgWsSocket(tcp, tls);
+            stage = "WebSocket upgrade";
             await socket.HandshakeAsync(hostHeader, path, ct);
+            tls = null; // ownership transferred to the connected socket
             return socket;
+        }
+        catch (OperationCanceledException ex) when (ct.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            tcp.Dispose();
+            throw new TimeoutException($"{stage}: тайм-аут подключения ({timeout.TotalSeconds:g} с).", ex);
+        }
+        catch (Exception ex) when (ex is SocketException or IOException or AuthenticationException)
+        {
+            tcp.Dispose();
+            throw new IOException($"{stage}: {ex.Message}", ex);
         }
         catch
         {
             tcp.Dispose();
             throw;
         }
+        finally { tls?.Dispose(); }
     }
 
     internal async Task SendBinaryAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
@@ -77,8 +100,8 @@ internal sealed class TgWsSocket : IAsyncDisposable
         {
             if (_closed) throw new IOException("WebSocket is closed.");
             byte[] frame = BuildFrame(0x2, payload.Span, mask: true);
-            await _tls.WriteAsync(frame, cancellationToken);
-            await _tls.FlushAsync(cancellationToken);
+            await _stream.WriteAsync(frame, cancellationToken);
+            await _stream.FlushAsync(cancellationToken);
         }
         finally
         {
@@ -97,11 +120,11 @@ internal sealed class TgWsSocket : IAsyncDisposable
             foreach (byte[] payload in payloads)
             {
                 byte[] frame = BuildFrame(0x2, payload, mask: true);
-                await _tls.WriteAsync(frame, cancellationToken);
+                await _stream.WriteAsync(frame, cancellationToken);
             }
 
             // Flush once for the whole batch instead of once per MTProto packet.
-            await _tls.FlushAsync(cancellationToken);
+            await _stream.FlushAsync(cancellationToken);
         }
         finally
         {
@@ -175,8 +198,8 @@ internal sealed class TgWsSocket : IAsyncDisposable
                        + "Sec-WebSocket-Version: 13\r\n"
                        + "Sec-WebSocket-Protocol: binary\r\n"
                        + "\r\n";
-        await _tls.WriteAsync(Encoding.ASCII.GetBytes(request), ct);
-        await _tls.FlushAsync(ct);
+        await _stream.WriteAsync(Encoding.ASCII.GetBytes(request), ct);
+        await _stream.FlushAsync(ct);
 
         byte[] response = await ReadHttpHeadersAsync(ct);
         string[] lines = Encoding.ASCII.GetString(response)
@@ -204,7 +227,7 @@ internal sealed class TgWsSocket : IAsyncDisposable
         byte[] one = new byte[1];
         while (buffer.Length < MaxHeaderBytes)
         {
-            int read = await _tls.ReadAsync(one, ct);
+            int read = await _stream.ReadAsync(one, ct);
             if (read == 0) throw new EndOfStreamException("Upstream closed during WebSocket handshake.");
             buffer.WriteByte(one[0]);
             if (buffer.Length >= 4)
@@ -221,7 +244,7 @@ internal sealed class TgWsSocket : IAsyncDisposable
     private async Task<(byte opcode, bool final, byte[] payload)> ReadFrameAsync(CancellationToken ct)
     {
         byte[] header = new byte[2];
-        await ReadExactlyAsync(_tls, header, ct);
+        await ReadExactlyAsync(_stream, header, ct);
         bool final = (header[0] & 0x80) != 0;
         byte opcode = (byte)(header[0] & 0x0F);
         bool masked = (header[1] & 0x80) != 0;
@@ -230,13 +253,13 @@ internal sealed class TgWsSocket : IAsyncDisposable
         if (length == 126)
         {
             byte[] ext = new byte[2];
-            await ReadExactlyAsync(_tls, ext, ct);
+            await ReadExactlyAsync(_stream, ext, ct);
             length = BinaryPrimitives.ReadUInt16BigEndian(ext);
         }
         else if (length == 127)
         {
             byte[] ext = new byte[8];
-            await ReadExactlyAsync(_tls, ext, ct);
+            await ReadExactlyAsync(_stream, ext, ct);
             length = BinaryPrimitives.ReadUInt64BigEndian(ext);
         }
 
@@ -244,9 +267,9 @@ internal sealed class TgWsSocket : IAsyncDisposable
             throw new InvalidDataException("WebSocket frame is too large.");
 
         byte[] mask = masked ? new byte[4] : Array.Empty<byte>();
-        if (masked) await ReadExactlyAsync(_tls, mask, ct);
+        if (masked) await ReadExactlyAsync(_stream, mask, ct);
         byte[] payload = new byte[(int)length];
-        if (payload.Length > 0) await ReadExactlyAsync(_tls, payload, ct);
+        if (payload.Length > 0) await ReadExactlyAsync(_stream, payload, ct);
         if (masked)
         {
             for (int i = 0; i < payload.Length; i++)
@@ -262,8 +285,8 @@ internal sealed class TgWsSocket : IAsyncDisposable
         {
             if (_closed) return;
             byte[] frame = BuildFrame(opcode, payload.Span, mask: true);
-            await _tls.WriteAsync(frame, ct);
-            await _tls.FlushAsync(ct);
+            await _stream.WriteAsync(frame, ct);
+            await _stream.FlushAsync(ct);
         }
         finally
         {
@@ -318,16 +341,12 @@ internal sealed class TgWsSocket : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (!_closed)
-        {
-            try { await SendControlAsync(0x8, ReadOnlyMemory<byte>.Empty, CancellationToken.None); }
-            catch { }
-            _closed = true;
-        }
+        // Losing upgrades must not block the winner on an unbounded close write.
+        _closed = true;
         _sendLock.Dispose();
-        await _tls.DisposeAsync();
         _tcp.Dispose();
+        return _stream.DisposeAsync();
     }
 }

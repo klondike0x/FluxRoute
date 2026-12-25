@@ -34,9 +34,19 @@ public partial class MainViewModel : ObservableObject
     /// Возвращает итог сохранения, чтобы вызывающий сообщил пользователю, уцелели ли правки
     /// (Codex P2, ревью pullrequestreview-5191807645 и pullrequestreview-5191837234).
     /// </summary>
-    public HostlistPendingEditsResult RequestApplicationShutdown()
+    /// <summary>
+    /// Синхронная точка входа для обработчиков событий: запускает асинхронное завершение и не
+    /// блокирует вызывающий поток.
+    /// </summary>
+    public void RequestApplicationShutdown() => _ = RequestApplicationShutdownAsync();
+
+    /// <summary>
+    /// Сохраняет незаписанные правки хостлистов и инициирует завершение приложения.
+    /// Все обращения к UI-потоку асинхронные и ограниченные по времени (AGENTS 02-ASYNC, ревью 8).
+    /// </summary>
+    public async Task<HostlistPendingEditsResult> RequestApplicationShutdownAsync()
     {
-        var outcome = SaveHostlistEditsBeforeShutdown();
+        var outcome = await SaveHostlistEditsBeforeShutdownAsync().ConfigureAwait(true);
 
         switch (outcome)
         {
@@ -50,8 +60,187 @@ public partial class MainViewModel : ObservableObject
         }
 
         IsApplicationShutdownRequested = true;
+
+        // ═══ Ревью 5–6: единственная точка входа для всех путей завершения (кнопка, трей, обновление
+        // приложения). Завершение — ОДНА разделяемая операция: любой вызывающий ждёт её же,
+        // поэтому «draining TG-прокси → остановка хоста → освобождение экземпляра» не может быть
+        // обойдён параллельным вызовом. ═══
+        _ = EnsureShutdownStartedAsync();
         return outcome;
     }
+
+    /// <summary>
+    /// Возвращает общую операцию завершения, создавая её при первом вызове. Повторные вызовы из
+    /// любого потока и любого пути получают ту же задачу — гонки «второй путь увидел null и остановил
+    /// хост раньше draining» больше нет (ревью 6).
+    /// </summary>
+    public Task EnsureShutdownStartedAsync()
+    {
+        lock (_shutdownSync)
+        {
+            return _shutdownTask ??= RunShutdownOnUiThreadAsync();
+        }
+    }
+
+    /// <summary>Запускает завершение (совместимая точка входа для обработчиков событий).</summary>
+    public void BeginShutdownSequence() => _ = EnsureShutdownStartedAsync();
+
+    /// <summary>
+    /// Выполняет последовательность завершения на UI-потоке: состояние ViewModel меняется там же,
+    /// где и обычно, поэтому нет обновления привязанных свойств из чужого потока.
+    /// </summary>
+    private async Task RunShutdownOnUiThreadAsync()
+    {
+        // ═══ Ревью 8: тестовый шов — детерминированное завершение без чужого Application. ═══
+        if (UiThreadOverride is not null)
+        {
+            await ShutdownApplicationAsync().ConfigureAwait(false);
+            return;
+        }
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess())
+        {
+            await ShutdownApplicationAsync().ConfigureAwait(false);
+            return;
+        }
+
+        // ═══ Ревью 8: ожидание UI-потока ограничено: если диспетчер не обслуживается (приложение
+        // уже закрывается или поток занят), завершение продолжается вне UI-потока — но обязательно
+        // выполняется целиком, иначе сервисы остались бы неостановленными. ═══
+        var uiOperation = dispatcher.InvokeAsync(ShutdownApplicationAsync);
+
+        await AwaitShutdownOperationOrFallbackAsync(
+            uiOperation,
+            UiThreadTimeout,
+            () =>
+            {
+                Debug.WriteLine("Завершение приложения: UI-поток не ответил, продолжаем вне UI-потока.");
+                return ShutdownApplicationAsync();
+            }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// При таймауте запускает запасное завершение только если callback диспетчера отменён до старта.
+    /// Если callback уже вернул внутреннюю задачу, ждёт её вместо запуска второй последовательности.
+    /// </summary>
+    internal static async Task AwaitShutdownOperationOrFallbackAsync(
+        DispatcherOperation<Task> uiOperation,
+        TimeSpan timeout,
+        Func<Task> fallback)
+    {
+        Task shutdownTask = uiOperation.Task.Unwrap();
+        try
+        {
+            await shutdownTask.WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // Abort возвращает true, только если callback ещё не выполнялся и снят с очереди.
+            // Если он уже стартовал, выполняется ровно его внутренняя задача завершения.
+            bool wasAborted = uiOperation.Abort()
+                || uiOperation.Status == DispatcherOperationStatus.Aborted;
+            if (wasAborted)
+                await fallback().ConfigureAwait(false);
+            else
+                await shutdownTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (uiOperation.Status == DispatcherOperationStatus.Aborted)
+        {
+            // При закрытии WPF очередь диспетчера может отменить callback без ожидания timeout.
+            // В этом случае внутренняя последовательность вообще не стартовала — запускаем её
+            // на foreground emergency runner вместо того, чтобы потерять cleanup.
+            await fallback().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// ЕДИНАЯ последовательность завершения приложения (ревью 10). Используется всеми путями:
+    /// закрытие окна, меню/трей, путь обновления и аварийный <c>OnExit</c>. Порядок:
+    /// <list type="number">
+    /// <item>запрет новых запусков защиты и отмена фоновых операций VM (оркестраторы, таймеры, трекер BAT);</item>
+    /// <item>остановка собственных процессов защиты (<c>winws.exe</c>) — иначе новая копия могла бы
+    /// запуститься, пока движок старой ещё работает;</item>
+    /// <item>draining TG-прокси;</item>
+    /// <item>остановка хоста (внутри отменяется восстановление DoH);</item>
+    /// <item><b>освобождение единственного экземпляра — последним шагом</b>;</item>
+    /// <item>закрытие приложения на UI-потоке.</item>
+    /// </list>
+    /// </summary>
+    /// <summary>
+    /// Фактический состав шагов завершения (в порядке выполнения). Используется координатором и
+    /// проверяется тестами: тесты работают с ЭТИМ списком, а не с собственной копией (ревью 12).
+    /// </summary>
+    internal List<(string Name, Func<Task> Step)> BuildShutdownSteps() =>
+    [
+        ("остановка поиска winws.exe", StopWinwsTrackingAsync),
+        ("остановка защиты", KillOwnedProtectionProcessesAsync),
+        ("остановка zapret2", StopZapret2ForShutdownAsync),
+        ("draining TG-прокси", StopTgProxyOnExitAsync),
+        ("остановка хоста", App.PrepareShutdownAsync),
+        ("ожидание завершения процессов движка", AwaitPendingExitWaitsAsync)
+    ];
+
+    /// <summary>
+    /// Остались ли свои процессы защиты. Проверяется перед освобождением единственного экземпляра:
+    /// пока процесс движка жив, блокировка не снимается (ревью 13).
+    /// </summary>
+    internal bool HasOwnedProtectionProcesses =>
+        CollectOwnedProtectionProcesses().Count > 0 || IsZapret2Running;
+
+    /// <summary>Имена шагов завершения в порядке выполнения — для тестов production-последовательности.</summary>
+    internal IReadOnlyList<string> ShutdownStepNames => BuildShutdownSteps().Select(step => step.Name).ToList();
+
+    private async Task ShutdownApplicationAsync()
+    {
+        Interlocked.Increment(ref _shutdownSequenceRuns);
+
+        // 0. Больше не запускаем защиту и отменяем фоновые операции этой модели представления.
+        try
+        {
+            Cleanup();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Debug.WriteLine($"Ошибка очистки ресурсов при выходе: {ex.Message}");
+        }
+
+        // ═══ Ревью 11: порядок шагов задаёт ApplicationShutdownCoordinator — тот же компонент, что
+        // покрыт тестами. Освобождение единственного экземпляра выполняет координатор ПОСЛЕДНИМ. ═══
+        var coordinator = new Core.Helpers.ApplicationShutdownCoordinator(
+            BuildShutdownSteps(),
+            App.ReleaseSingleInstanceForShutdown,
+            ex => Debug.WriteLine($"Шаг завершения приложения: {ex.Message}"),
+            releasePrecondition: () => !HasOwnedProtectionProcesses);
+
+        await coordinator.RunAsync().ConfigureAwait(true);
+
+        // ═══ Ревью 8: Shutdown() вправе вызывать только UI-поток приложения. Если последовательность
+        // выполнялась вне его (UI-поток не ответил, хедлесс-режим), закрытие планируется на диспетчере
+        // приложения, а ошибки не ломают завершение. ═══
+        try
+        {
+            var app = Application.Current;
+            if (app is null)
+                return;
+
+            if (app.Dispatcher.CheckAccess())
+                app.Shutdown();
+            else
+                _ = app.Dispatcher.InvokeAsync(app.Shutdown);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Debug.WriteLine($"Закрытие приложения не выполнено: {ex.Message}");
+        }
+    }
+
+    private readonly object _shutdownSync = new();
+    private Task? _shutdownTask;
+    private int _shutdownSequenceRuns;
+
+    /// <summary>Сколько раз реально выполнялась последовательность завершения (для тестов).</summary>
+    internal int ShutdownSequenceRuns => Volatile.Read(ref _shutdownSequenceRuns);
 
     /// <summary>
     /// Сохраняет незаписанные правки хостлистов перед программным завершением. Путь обновления может
@@ -60,28 +249,54 @@ public partial class MainViewModel : ObservableObject
     /// (Codex P2, ревью pullrequestreview-5191769205). Возвращает итог сохранения
     /// (Codex P2, ревью pullrequestreview-5191807645 и pullrequestreview-5191837234).
     /// </summary>
-    private HostlistPendingEditsResult SaveHostlistEditsBeforeShutdown()
+    private async Task<HostlistPendingEditsResult> SaveHostlistEditsBeforeShutdownAsync()
     {
-        var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.CheckAccess()
-            || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+        // ═══ Ревью 8: раньше здесь был БЛОКИРУЮЩИЙ dispatcher.Invoke — при неотвечающем UI-потоке
+        // завершение приложения залипало навсегда. Теперь ожидание ограничено, а при недоступном
+        // диспетчере (тесты, CLI, завершение) сохранение выполняется на текущем потоке. ═══
+        if (UiThreadOverride is not null
+            || Application.Current?.Dispatcher is not { } dispatcher
+            || dispatcher.CheckAccess()
+            || dispatcher.HasShutdownStarted
+            || dispatcher.HasShutdownFinished)
         {
             return Hostlists.SavePendingEdits();
         }
 
-        return dispatcher.Invoke(() => Hostlists.SavePendingEdits());
+        DispatcherOperation<HostlistPendingEditsResult> saveOperation =
+            dispatcher.InvokeAsync(() => Hostlists.SavePendingEdits());
+        try
+        {
+            return await saveOperation.Task
+                .WaitAsync(UiThreadTimeout)
+                .ConfigureAwait(true);
+        }
+        catch (TimeoutException)
+        {
+            // Если callback ещё в очереди, снимаем его. Если уже выполняется, не запускаем
+            // параллельное сохранение из worker-потока: SavePendingEdits меняет WPF-bound state.
+            bool wasAborted = saveOperation.Abort()
+                || saveOperation.Status == DispatcherOperationStatus.Aborted;
+            Debug.WriteLine(wasAborted
+                ? "Сохранение правок хостлистов: UI-поток не ответил — queued save отменён."
+                : "Сохранение правок хостлистов: UI-поток не ответил — save уже выполняется, fallback пропущен.");
+            return HostlistPendingEditsResult.NotPreserved;
+        }
     }
 
     /// <summary>
-    /// Блокирующе сообщает о потере буфера перед программным завершением.
+    /// Сообщает о потере буфера перед программным завершением, не блокируя вызывающий поток.
     /// Логи в память уже не успеют увидеть пользователь или редактор — приложение закрывается.
     /// </summary>
-    private static void ShowPendingEditsLossWarning()
+    private void ShowPendingEditsLossWarning()
     {
         const string title = "⚠️ Правки хостлистов потеряны";
         const string message =
             "Не удалось сохранить правки ни в исходный файл, ни в копию восстановления.\n\n" +
             "Содержимое редактора будет потеряно после закрытия приложения.";
+
+        if (UiThreadOverride is not null)
+            return;
 
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
@@ -92,7 +307,7 @@ public partial class MainViewModel : ObservableObject
         if (dispatcher.CheckAccess())
             ShowDialog();
         else
-            dispatcher.Invoke(ShowDialog);
+            _ = dispatcher.InvokeAsync(ShowDialog);   // без блокировки вызывающего потока (ревью 8)
     }
 
     // ── Коллекции ──
@@ -108,6 +323,46 @@ public partial class MainViewModel : ObservableObject
     public ObservableCollection<string> RecentLogs { get; } = new();
     public ObservableCollection<string> UpdateLogs => Updates.UpdateLogs;
     public ObservableCollection<string> ServiceLogs => Service.ServiceLogs;
+
+    /// <summary>
+    /// Журнал движка zapret/winws и драйвера WinDivert (issue #101).
+    /// Раньше эти строки попадали в общую коллекцию и подписывались категорией «ИИ».
+    /// </summary>
+    public ObservableCollection<string> ZapretLogs { get; } = new();
+
+    /// <summary>
+    /// Тестовый шов: подменяет переход в UI-поток. В тестах позволяет проверять журнал и состояние
+    /// детерминированно, не завися от чужого <c>Application</c> (ревью 8).
+    /// </summary>
+    internal Func<Action, Task>? UiThreadOverride { get; set; }
+
+    /// <summary>Пишет строку в журнал движка zapret (с переходом в UI-поток).</summary>
+    private void AddZapretLog(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+            return;
+
+        if (UiThreadOverride is not null)
+        {
+            AddZapretLogCore(message);
+            return;
+        }
+
+        if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(() => AddZapretLogCore(message));
+            return;
+        }
+
+        AddZapretLogCore(message);
+    }
+
+    private void AddZapretLogCore(string message)
+    {
+        ZapretLogs.Add(message);
+        while (ZapretLogs.Count > MaxLogEntries)
+            ZapretLogs.RemoveAt(0);
+    }
     // Коллекции для менеджера доменов (UI)
 
     // ── Пресеты конфигурации ──
@@ -203,9 +458,17 @@ public partial class MainViewModel : ObservableObject
         // 3. Перезапустить защиту
         if (IsRunning)
         {
-            Stop();
+            // ═══ v1.7.2 (ревью 2): пресет применяет пользователь, поэтому бюджет предохранителя
+            // не расходуется, но барьер жизненного цикла проверяется внутри UI-callback:
+            // если за время задержки нажат Stop, защита не поднимется.
+            var presetGeneration = StopProtection(userInitiated: false);
             await Task.Delay(1200).ConfigureAwait(false);
-            Application.Current.Dispatcher.Invoke(Start);
+
+            await StartProtectionAutomaticallyAsync(
+                presetGeneration,
+                ProtectionRestartKind.Interactive,
+                "применение пресета",
+                useLimiter: false).ConfigureAwait(true);
         }
 
         AddToRecentLogs($"✅ Пресет «{preset.Name}» применён");
@@ -488,7 +751,7 @@ public partial class MainViewModel : ObservableObject
     /// Принудительный выход из приложения (обход CloseToTray, всегда показывает подтверждение).
     /// </summary>
     [RelayCommand]
-    private void ExitApplication()
+    private async Task ExitApplicationAsync()
     {
         if (CustomDialog.Show(
                 "Завершить работу FluxRoute?",
@@ -498,20 +761,35 @@ public partial class MainViewModel : ObservableObject
                 isDanger: true)
             && Hostlists.TryLeave())
         {
-            RequestApplicationShutdown();
-            Application.Current.Shutdown();
+            // ═══ Ревью 2–5: асинхронно останавливаем TG-прокси и хост (без блокировки UI-потока),
+            // и только затем завершаем приложение. ═══
+            await RequestApplicationShutdownAsync().ConfigureAwait(true);
+
+            await EnsureShutdownStartedAsync().ConfigureAwait(true);
         }
     }
 
     /// <summary>
     /// Внешний метод для MainWindow — устанавливает флаг подтверждённого закрытия.
     /// Вызывается из OnTrayExitRequested.
+    ///
+    /// ═══ Ревью 2: хост останавливается асинхронно (без <c>GetAwaiter().GetResult()</c> в OnExit),
+    /// затем мьютекс единственного экземпляра отпускается последним. ═══
     /// </summary>
-    public void ConfirmClose()
+    public async Task ConfirmCloseAsync()
     {
-        RequestApplicationShutdown();
-        Application.Current.Shutdown();
+        // Последовательность завершения общая для всех путей: TG-прокси (draining) → хост →
+        // освобождение единственного экземпляра → закрытие приложения (ревью 4–6).
+        await RequestApplicationShutdownAsync().ConfigureAwait(true);
+
+        await EnsureShutdownStartedAsync().ConfigureAwait(true);
     }
+
+    /// <summary>Признак того, что приложение завершается (запуск защиты после этого запрещён).</summary>
+    internal bool IsShuttingDown => _protectionLifecycle.IsShuttingDown || _isCleaningUp;
+
+    /// <summary>Совместимый синхронный вход для существующих вызовов (обработчики событий трея).</summary>
+    public void ConfirmClose() => _ = ConfirmCloseAsync();
 
     // ── События ──
     public event EventHandler? OpenSettingsRequested;
@@ -522,10 +800,17 @@ public partial class MainViewModel : ObservableObject
     public string SelectedScriptName => SelectedProfile?.FileName ?? "—";
     [ObservableProperty] private ProfileItem? selectedProfile;
 
+    // ═══ v1.7.2: страж жизненного цикла защиты — поколения, явный Stop, предохранитель частоты ═══
+    private readonly ProtectionLifecycleGuard _protectionLifecycle = new();
+
     partial void OnSelectedProfileChanged(ProfileItem? oldValue, ProfileItem? newValue)
     {
+        // ═══ v1.7.2 (issue #99): смена считается настоящей только по содержимому профиля.
+        // Обновление списка стратегий пересоздаёт объекты с тем же файлом — это не выбор пользователя.
+        var sameProfile = ProfileSwitchPolicy.IsSameProfile(oldValue, newValue);
+
         if (!_suppressProfileWarning && _settingsLoaded && ShowProfileSwitchWarning
-            && oldValue is not null && newValue is not null)
+            && !sameProfile && oldValue is not null && newValue is not null)
         {
             if (!CustomDialog.Show(
                 "⚠️ Смена стратегии",
@@ -545,11 +830,9 @@ public partial class MainViewModel : ObservableObject
         RunningScriptName = newValue?.FileName ?? "—";
         NotifyEngineSummaryProperties();
         SaveSettings();
-        if (!_suppressProfileWarning && _settingsLoaded && IsRunning && newValue is not null)
-        {
-            Stop();
-            Start();
-        }
+
+        if (ProfileSwitchPolicy.ShouldRestartProtection(oldValue, newValue, IsRunning, _suppressProfileWarning))
+            RestartProtectionForSelectionChange();
     }
 
     // ═══ v1.6.0: Дефолтный профиль для триггеров ═══
@@ -621,9 +904,9 @@ public partial class MainViewModel : ObservableObject
         if (value == 1) OnTgProxyTabActivated();
         if (value == 2)
         {
-            _aiOrchestrator.SyncRegistryFromEngine();
+        _aiOrchestrator.SyncRegistryFromEngine();
             RefreshAiDashboard();
-            RebuildAiStrategyRows();
+        RebuildAiStrategyRows();
         }
         // ═══ v1.7.0: Активация вкладки Хостлисты ═══
         if (value == 3)
@@ -822,7 +1105,7 @@ public partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(ActiveServicesSummary));
         SaveSettings();
         if (_settingsLoaded)
-            ApplyOrchestratorEnabledState();
+            _ = ApplyOrchestratorEnabledStateAsync();
     }
     [ObservableProperty] private string orchestratorStatus = "Не запущен";
     [ObservableProperty] private string orchestratorNextCheck = "—";
@@ -889,7 +1172,11 @@ public partial class MainViewModel : ObservableObject
     private readonly AiHistoryStore _aiHistoryStore;
     private readonly NetworkFingerprintProvider _aiFingerprints;
     private readonly NetworkChangeWatcher _aiNetworkWatcher;
-    private readonly DispatcherTimer _orchestratorUiTimer = new(DispatcherPriority.Render) { Interval = TimeSpan.FromSeconds(1) };
+    /// <summary>
+    /// UI-таймеры создаются только при наличии UI-диспетчера: без него (тесты, CLI) создание
+    /// таймера заводило бы Dispatcher на рабочем потоке без обработки сообщений (ревью 3).
+    /// </summary>
+    private DispatcherTimer? _orchestratorUiTimer;
 
     // ── Сервис (wrappers → ServiceViewModel) ──
     public bool GameFilterEnabled => Service.GameFilterEnabled;
@@ -909,7 +1196,7 @@ public partial class MainViewModel : ObservableObject
 
     // ── Runtime ──
     private DateTimeOffset? _runStartedAt;
-    private readonly DispatcherTimer _uptimeTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private DispatcherTimer? _uptimeTimer;
     private string EngineBinDir => Path.Combine(EngineDir, "bin");
     private string WinwsPath => Path.Combine(EngineBinDir, "winws.exe");
     private string WinDivertDllPath => Path.Combine(EngineBinDir, "WinDivert.dll");
@@ -919,7 +1206,13 @@ public partial class MainViewModel : ObservableObject
     private Process? _runningProcess;
     private CancellationTokenSource? _hideWindowsCts;
     private volatile HashSet<uint> _trackedPids = [];
-    private string EngineDir => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine");
+    /// <summary>
+    /// Тестовый шов: подмена каталога движка, чтобы интеграционные тесты работали в своём каталоге и
+    /// не создавали профили рядом с тестовой сборкой (ревью 10).
+    /// </summary>
+    internal string? EngineDirOverride { get; set; }
+
+    private string EngineDir => EngineDirOverride ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine");
 
     private readonly IUpdaterService _updater;
     private readonly IAppUpdaterService _appUpdater;
@@ -964,7 +1257,7 @@ public partial class MainViewModel : ObservableObject
             if (IsZapret2Selected && Zapret2Status.Winws2Running)
                 _ = StopZapret2Async();
             else if (IsRunning)
-                Stop();
+                StopProtection(userInitiated: true);
 
             _selectedComponent = normalized;
             OnPropertyChanged();
@@ -998,11 +1291,17 @@ public partial class MainViewModel : ObservableObject
     private bool _suppressProfileWarning;
 
     // ── Системные ──
+    // Устаревшая ветка Run: в 1.7.2 FluxRoute всегда работает с правами администратора, поэтому
+    // автозапуск из реестра не используется. Поле нужно только для миграции старых настроек:
+    // при старте запись Run заменяется задачей Планировщика, после чего значение сбрасывается.
     [ObservableProperty] private bool autoStartEnabled = false;
     partial void OnAutoStartEnabledChanged(bool value)
     {
-        AutoStartService.SetEnabled(value);
+        if (!_settingsLoaded) return;
+        if (!value)
+            AutoStartService.SetEnabled(false);
         SaveSettings();
+        ApplyAutostartPlan(allowCreateTask: false);
     }
     [ObservableProperty] private bool minimizeToTray = false;
     partial void OnMinimizeToTrayChanged(bool value) => SaveSettings();
@@ -1017,69 +1316,175 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool closeToTray = true;
     partial void OnCloseToTrayChanged(bool value) => SaveSettings();
 
-    // Сохранённый выбор режима работы без прав администратора.
-    [ObservableProperty] private bool rememberAdminChoice;
-    partial void OnRememberAdminChoiceChanged(bool value)
-    {
-        if (value)
-            _adminChoiceContinueWithout = !IsRunningAsAdmin();
-        SaveSettings();
-    }
-    private bool _adminChoiceContinueWithout = true;
-
-    private static bool IsRunningAsAdmin()
-    {
-        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
-        var principal = new System.Security.Principal.WindowsPrincipal(identity);
-        return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
-    }
+    // ═══ Ревью 3: режим доверия к обновлениям движка (без UI-тумблера: значение переносится
+    // через настройки и описано в docs/updates.md). ═══
+    [ObservableProperty] private bool engineUpdatesAllowUnlistedVersions;
+    partial void OnEngineUpdatesAllowUnlistedVersionsChanged(bool value) => SaveSettings();
 
     // ═══ v1.6.0: Автозапуск через Планировщик задач ═══
     [ObservableProperty] private bool taskSchedulerAutoStart;
     partial void OnTaskSchedulerAutoStartChanged(bool value)
     {
-        if (_suppressTaskSchedulerChanged) return;
-        var exePath = Environment.ProcessPath
-            ?? System.Reflection.Assembly.GetEntryAssembly()?.Location ?? "";
+        // При загрузке приоритет и задержка ещё не прочитаны. Задачу проверит ApplyAutostartPlan.
+        if (!_settingsLoaded || _suppressTaskSchedulerChanged) return;
+        var exePath = Core.Helpers.AppPathResolver.ExecutablePath;
         if (!string.IsNullOrEmpty(exePath))
         {
-            try
+            if (value)
             {
-                if (value)
-                    _taskScheduler.CreateTask(exePath, HighPriorityStartupEnabled, DelayedAutoStartSeconds);
-                else
-                    _taskScheduler.RemoveTask();
-
-                AddToRecentLogs(value ? "✅ Задача автозапуска создана" : "🗑 Задача автозапуска удалена");
-            }
-            catch (Exception ex)
-            {
-                // ═══ v1.6.0: Диагностика автозапуска — показываем понятное сообщение ═══
-                var message = ex.Message.Contains("Access", StringComparison.OrdinalIgnoreCase)
-                    ? "Недостаточно прав для создания задачи в Планировщике. Запустите приложение от администратора."
-                    : $"Ошибка Планировщика задач: {ex.Message}";
-                Logs.Add($"❌ {message}");
-                AddToRecentLogs($"❌ Ошибка автозапуска: {ex.Message}");
-
-                CustomDialog.Show(
-                    "❌ Ошибка автозапуска",
-                    message,
-                    "OK", isDanger: true);
-
-                // Откатываем чекбокс
-                _ = Application.Current?.Dispatcher.BeginInvoke(() =>
+                // ═══ v1.7.2: результат вместо исключений — сервис возвращает готовый текст ошибки,
+                // в том числе когда сам Планировщик недоступен (NRE из библиотеки больше не улетает).
+                var result = _taskScheduler.CreateTask(exePath, HighPriorityStartupEnabled, DelayedAutoStartSeconds);
+                if (!result.Succeeded)
                 {
-                    _suppressTaskSchedulerChanged = true;
-                    TaskSchedulerAutoStart = false;
-                    _suppressTaskSchedulerChanged = false;
-                });
-                // ═══════════════════════════════════════════════════════════
-                return;
+                    var message = result.Error ?? "Не удалось создать задачу автозапуска в Планировщике.";
+                    Logs.Add($"❌ {message}");
+                    AddToRecentLogs("❌ Ошибка автозапуска");
+
+                    CustomDialog.Show(
+                        "❌ Ошибка автозапуска",
+                        message,
+                        "OK", isDanger: true);
+
+                    // Откатываем чекбокс
+                    _ = Application.Current?.Dispatcher.BeginInvoke(() =>
+                    {
+                        _suppressTaskSchedulerChanged = true;
+                        TaskSchedulerAutoStart = false;
+                        _suppressTaskSchedulerChanged = false;
+                    });
+                    return;
+                }
+
+                AddToRecentLogs("✅ Задача автозапуска создана");
+            }
+            else
+            {
+                _taskScheduler.RemoveTask();
+                // Автозапуск выключен пользователем: запись в ветке Run тоже убираем, иначе
+                // с обязательным UAC она давала бы запрос прав при следующем входе в систему.
+                AutoStartService.SetEnabled(false);
+                if (AutoStartEnabled)
+                {
+                    _applyingAutostartPlan = true;
+                    try
+                    {
+                        AutoStartEnabled = false;
+                    }
+                    finally
+                    {
+                        _applyingAutostartPlan = false;
+                    }
+                }
+                AddToRecentLogs("🗑 Задача автозапуска удалена");
             }
         }
         SaveSettings();
+        ApplyAutostartPlan(allowCreateTask: false);
     }
     private bool _suppressTaskSchedulerChanged;
+
+    // ═══ v1.7.2: приведение автозапуска к виду «вход в систему без UAC» (issue #103) ═══
+    private bool _applyingAutostartPlan;
+
+    /// <summary>
+    /// Сообщает в журнал о проблеме старта, которую не показываем отдельным модальным окном:
+    /// сбой настройки автозапуска или восстановления DoH (issue #90, #105).
+    /// </summary>
+    public void ReportStartupNotice(string message, string recentLogMessage)
+    {
+        Logs.Add($"⚠️ {message}");
+        AddToRecentLogs(recentLogMessage);
+    }
+
+    /// <summary>
+    /// Приводит настройки автозапуска к состоянию, в котором вход в систему проходит без UAC.
+    /// FluxRoute 1.7.2 всегда запускается с правами администратора, поэтому автозапуск возможен
+    /// только через задачу Планировщика с высшими правами. Устаревшая запись в ветке Run
+    /// заменяется этой задачей и удаляется, если задача успешно создана или уже существует.
+    /// </summary>
+    /// <param name="allowCreateTask">
+    /// true — нормализация при старте приложения (можно включить автозапуск через Планировщик);
+    /// false — реакция на действия пользователя в интерфейсе: снятую галочку не возвращаем.
+    /// </param>
+    private void ApplyAutostartPlan(bool allowCreateTask)
+    {
+        if (_applyingAutostartPlan || !_settingsLoaded)
+            return;
+
+        _applyingAutostartPlan = true;
+        try
+        {
+            var taskState = _taskScheduler.GetState();
+            var plan = AdminStartupPolicy.BuildAutostartPlan(
+                registryEnabled: AutoStartEnabled,
+                taskEnabled: TaskSchedulerAutoStart,
+                taskRunsElevated: taskState.RunsWithHighestPrivileges,
+                allowCreateTask: allowCreateTask);
+
+            // Если задан автозапуск через Планировщик, восстановим отсутствующую задачу,
+            // но не перезапишем исправную при каждом старте.
+            var restoreMissingTask = allowCreateTask && TaskSchedulerAutoStart && !taskState.Exists;
+            if (plan.IsEmpty && !restoreMissingTask)
+                return;
+
+            // ═══ Порядок важен: сначала создаём/чиним задачу Планировщика и только при успехе
+            // убираем запись из ветки Run. Иначе при сбое Планировщика пользователь остался бы
+            // вообще без автозапуска (старая запись Run в этом случае сработает с запросом UAC).
+            if (plan.CreateOrFixScheduledTask || restoreMissingTask)
+            {
+                var exePath = Core.Helpers.AppPathResolver.ExecutablePath;
+                if (string.IsNullOrEmpty(exePath))
+                    return;
+
+                var createResult = _taskScheduler.CreateTask(exePath, HighPriorityStartupEnabled, DelayedAutoStartSeconds);
+                if (!createResult.Succeeded)
+                {
+                    // Задачу создать не удалось — запись в ветке Run оставляем как резервный вариант,
+                    // иначе пользователь остался бы вовсе без автозапуска.
+                    Logs.Add($"❌ Не удалось настроить автозапуск с правами: {createResult.Error}");
+                    AddToRecentLogs("⚠️ Автозапуск с правами не настроен");
+
+                    ReportStartupNotice(
+                        "Автозапуск с правами администратора не настроен: не удалось создать задачу Планировщика "
+                        + $"({createResult.Error}). При входе в систему Windows запросит подтверждение UAC; "
+                        + "попробуйте включить «Использовать планировщик для автозапуска» ещё раз.",
+                        "⚠️ Автозапуск с правами не настроен");
+                    return;
+                }
+
+                // RegisterTaskDefinition создаёт задачу с RunLevel.Highest (см. Win32TaskSchedulerBackend).
+                taskState = new AutostartTaskState(Exists: true, RunsWithHighestPrivileges: true);
+                Logs.Add("🛡 Автозапуск настроен через Планировщик задач — вход в систему без запроса прав.");
+                AddToRecentLogs("🛡 Автозапуск с правами администратора настроен");
+            }
+
+            if (plan.EnableScheduledTaskSetting && !TaskSchedulerAutoStart)
+            {
+                _suppressTaskSchedulerChanged = true;
+                TaskSchedulerAutoStart = true;
+                _suppressTaskSchedulerChanged = false;
+            }
+
+            if (plan.RemoveRegistryEntry && taskState.Exists && taskState.RunsWithHighestPrivileges)
+            {
+                AutoStartEnabled = false;
+                Logs.Add("🧹 Автозапуск из ветки Run отключён: при обязательном UAC он давал бы лишний запрос при входе.");
+            }
+
+            SaveSettings();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Автозапуск — необязательная настройка: ошибка доступа к Планировщику не должна
+            // ломать запуск приложения.
+            Logs.Add($"❌ Не удалось настроить автозапуск с правами: {ex.Message}");
+        }
+        finally
+        {
+            _applyingAutostartPlan = false;
+        }
+    }
 
     // ═══ v1.6.0: Высокий приоритет автозагрузки ═══
     [ObservableProperty] private bool highPriorityStartupEnabled;
@@ -1089,20 +1494,19 @@ public partial class MainViewModel : ObservableObject
         // Пересоздаём задачу с новым приоритетом, если она существует
         if (_settingsLoaded && TaskSchedulerAutoStart)
         {
-            var exePath = Environment.ProcessPath
-                ?? System.Reflection.Assembly.GetEntryAssembly()?.Location ?? "";
+            var exePath = Core.Helpers.AppPathResolver.ExecutablePath;
             if (!string.IsNullOrEmpty(exePath))
             {
-                try
+                var priorityResult = _taskScheduler.CreateTask(exePath, value, DelayedAutoStartSeconds);
+                if (priorityResult.Succeeded)
                 {
-                    _taskScheduler.CreateTask(exePath, value, DelayedAutoStartSeconds);
                     AddToRecentLogs(value
                         ? "⚡ Приоритет автозагрузки: высокий"
                         : "🔹 Приоритет автозагрузки: нормальный");
                 }
-                catch (Exception ex)
+                else
                 {
-                    Logs.Add($"❌ Ошибка изменения приоритета: {ex.Message}");
+                    Logs.Add($"❌ Ошибка изменения приоритета: {priorityResult.Error}");
                 }
             }
         }
@@ -1119,18 +1523,17 @@ public partial class MainViewModel : ObservableObject
         // Пересоздаём задачу с новой задержкой
         if (_settingsLoaded && TaskSchedulerAutoStart)
         {
-            var exePath = Environment.ProcessPath
-                ?? System.Reflection.Assembly.GetEntryAssembly()?.Location ?? "";
+            var exePath = Core.Helpers.AppPathResolver.ExecutablePath;
             if (!string.IsNullOrEmpty(exePath))
             {
-                try
+                var delayResult = _taskScheduler.CreateTask(exePath, HighPriorityStartupEnabled, DelayedAutoStartSeconds);
+                if (delayResult.Succeeded)
                 {
-                    _taskScheduler.CreateTask(exePath, HighPriorityStartupEnabled, DelayedAutoStartSeconds);
                     AddToRecentLogs($"⏱ Задержка автозапуска: {DelayedAutoStartSeconds} сек");
                 }
-                catch (Exception ex)
+                else
                 {
-                    Logs.Add($"❌ Ошибка изменения задержки: {ex.Message}");
+                    Logs.Add($"❌ Ошибка изменения задержки: {delayResult.Error}");
                 }
             }
         }
@@ -1163,6 +1566,9 @@ public partial class MainViewModel : ObservableObject
     // ═══ v1.7.0: НОВОЕ — сервис исключений антивируса ═══
     private readonly IAntivirusExclusionService? _antivirusExclusion;
 
+    // ═══ v1.7.2: разбор причины мгновенного выхода winws.exe (issue #100) ═══
+    private readonly IWinDivertStateInspector _winDivertInspector;
+
     public MainViewModel(
         ISettingsService settingsService,
         IUpdaterService updaterService,
@@ -1177,7 +1583,8 @@ public partial class MainViewModel : ObservableObject
         BatMaterializer aiMaterializer,
         IHttpClientFactory httpClientFactory,
         ModsViewModel? modsViewModel = null,
-                ITaskSchedulerService? taskScheduler = null,
+        // ═══ Ревью 3: сервисы приходят из DI, а не создаются внутри ViewModel. ═══
+        ITaskSchedulerService taskScheduler = null!,
         TrayIconService? trayIcon = null,
         DohViewModel? doh = null,
         INetworkTrafficMonitor? networkTrafficMonitor = null,
@@ -1185,9 +1592,17 @@ public partial class MainViewModel : ObservableObject
         IAntivirusExclusionService? antivirusExclusionService = null,
         IZapret2StatusService? zapret2StatusService = null,
         IZapret2DiagnosticsService? zapret2DiagnosticsService = null,
-        IZapret2RecoveryService? zapret2RecoveryService = null)
+        IZapret2RecoveryService? zapret2RecoveryService = null,
+        IWinDivertStateInspector winDivertStateInspector = null!)
     {
+        // ═══ Ревью 3: обе зависимости обязательны и приходят из DI (см. App.ConfigureApplicationServices). ═══
+        _winDivertInspector = winDivertStateInspector;
+
         _settingsService = settingsService;
+
+        // ═══ Ревью 5: аварийный путь (App.OnExit без предварительной остановки) тоже должен
+        // останавливать TG-прокси с draining, но у App нет доступа к ViewModel. ═══
+        App.ShutdownPreparationHook = StopTgProxyOnExitAsync;
         _updater = updaterService;
         _connectivity = connectivity;
         _appUpdater = appUpdaterService;
@@ -1196,7 +1611,7 @@ public partial class MainViewModel : ObservableObject
         _aiFingerprints = aiFingerprints;
         _aiNetworkWatcher = aiNetworkWatcher;
         _httpClientFactory = httpClientFactory;
-        _taskScheduler = taskScheduler ?? new TaskSchedulerService();
+        _taskScheduler = taskScheduler;
         _trayIcon = trayIcon;
         Doh = doh;
         _evolver = aiEvolver;
@@ -1278,7 +1693,8 @@ public partial class MainViewModel : ObservableObject
             refreshDiagnostics: RefreshDiagnostics,
             addAppLog: msg => Logs.Add(msg),
             addRecentLog: AddToRecentLogs,
-            requestApplicationShutdown: RequestApplicationShutdown);
+            requestApplicationShutdown: RequestApplicationShutdownAsync,
+            completeShutdownAsync: EnsureShutdownStartedAsync);
 
         Diagnostics.PropertyChanged += (_, e) => OnPropertyChanged(e.PropertyName);
         Service.PropertyChanged += (_, e) =>
@@ -1301,10 +1717,8 @@ public partial class MainViewModel : ObservableObject
 
         Logs.Add("Приложение запущено.");
         AddToRecentLogs("🚀 Приложение запущено");
-
         var settings = _settingsService.Load();
         ApplySettings(settings);
-
         LoadProfiles();
         InitializeProfileWatcher();
 
@@ -1328,8 +1742,10 @@ public partial class MainViewModel : ObservableObject
             foreach (var s in sorted) ProfileScores.Add(s);
             Logs.Add("📊 Рейтинг стратегий восстановлен.");
         }
-
         _settingsLoaded = true;
+        // Автозапуск приводим к виду «вход в систему без UAC» после загрузки настроек (issue #103):
+        // до этого момента сеттеры настроек не должны трогать Планировщик и реестр.
+        ApplyAutostartPlan(allowCreateTask: true);
         InitializeZapret2Status();
 
         if (!Directory.Exists(EngineDir) || Directory.GetFiles(EngineDir, "*.bat").Length == 0)
@@ -1349,17 +1765,19 @@ public partial class MainViewModel : ObservableObject
                 }
             }, TaskScheduler.Default);
         }
-
         DisableNativeUpdateCheck();
         Updates.CurrentEngineVersion = _updater.GetLocalVersion(EngineDir);
         _ = Updates.CheckOnStartupAsync();
         RefreshDiagnostics();
         Service.Refresh();
 
-        _uptimeTimer.Tick += (_, _) => UpdateRuntimeInfo();
-        _uptimeTimer.Start();
+        if (HasUiDispatcher)
+        {
+            _uptimeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _uptimeTimer.Tick += (_, _) => UpdateRuntimeInfo();
+            _uptimeTimer.Start();
+        }
         UpdateRuntimeInfo();
-
         _orchestrator = new OrchestratorService(
             getProfiles: () => Profiles,
             getActiveProfile: () => SelectedProfile,
@@ -1378,7 +1796,6 @@ public partial class MainViewModel : ObservableObject
                 .Select(x => (x.profile!, x.Score));
             _orchestrator.RestoreRankedProfiles(saved, settings.LastProfileFileName);
         }
-
         _aiOrchestrator = new AiOrchestratorService(
             () => Profiles,
             () => SelectedProfile,
@@ -1401,31 +1818,36 @@ public partial class MainViewModel : ObservableObject
             aiMaterializer);
         _aiOrchestrator.StatusChanged += OnOrchestratorStatus;
 
-        _orchestratorUiTimer.Tick += (_, _) => UpdateOrchestratorNextCheck();
-        _orchestratorUiTimer.Start();
-
+        if (HasUiDispatcher)
+        {
+            _orchestratorUiTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromSeconds(1) };
+            _orchestratorUiTimer.Tick += (_, _) => UpdateOrchestratorNextCheck();
+            _orchestratorUiTimer.Start();
+        }
         _aiOrchestrator.SyncRegistryFromEngine();
         RebuildAiStrategyRows();
-
         InitializeTgProxyOnStartup();
 
         // ═══ v1.6.0: Автозапуск последнего профиля через 2.5 сек ═══
         if (AutoLaunchProfile && SelectedProfile is not null)
         {
+            // ═══ v1.7.2 (ревью 2): автозапуск последнего профиля тоже идёт через общий барьер —
+            // в том числе на случай, если пользователь успел остановить защиту за время задержки.
+            var autoLaunchGeneration = _protectionLifecycle.Generation;
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(2500);
-                    Application.Current.Dispatcher.Invoke(() =>
-                    {
-                        if (SelectedProfile is not null && !IsRunning)
-                        {
-                            Logs.Add($"🚀 Автозапуск профиля: {SelectedProfile.DisplayName}");
-                            AddToRecentLogs($"🚀 Автозапуск профиля: {SelectedProfile.DisplayName}");
-                            Start();
-                        }
-                    });
+                    await Task.Delay(2500).ConfigureAwait(false);
+                    var started = await StartProtectionAutomaticallyAsync(
+                            autoLaunchGeneration,
+                            ProtectionRestartKind.Interactive,
+                            "автозапуск последнего профиля",
+                            precondition: () => SelectedProfile is not null && !IsRunning)
+                        .ConfigureAwait(false);
+
+                    if (started)
+                        AddToRecentLogs($"🚀 Автозапуск профиля: {CurrentStrategy}");
                 }
                 catch (Exception ex)
                 {
@@ -1498,16 +1920,15 @@ public partial class MainViewModel : ObservableObject
         SimpleMode = settings.SimpleMode;
         // ═══ v1.6.0: Крестик сворачивает в трей ═══
         CloseToTray = settings.CloseToTray;
-        RememberAdminChoice = settings.RememberAdminChoice;
-        _adminChoiceContinueWithout = settings.AdminChoiceContinueWithout;
         // ═══════════════════════════════════════
         GameFilterProtocol = settings.GameFilterProtocol;
         ShowProfileSwitchWarning = settings.ShowProfileSwitchWarning;
 
         // ═══ v1.6.0 ═══
+        EngineUpdatesAllowUnlistedVersions = settings.EngineUpdatesAllowUnlistedVersions;
         TaskSchedulerAutoStart = settings.TaskSchedulerAutoStart;
         HighPriorityStartupEnabled = settings.HighPriorityStartupEnabled;
-        DelayedAutoStartSeconds = settings.DelayedAutoStartSeconds > 0 ? settings.DelayedAutoStartSeconds : 30;
+        DelayedAutoStartSeconds = Math.Clamp(settings.DelayedAutoStartSeconds, 0, 300);
         AutoLaunchProfile = settings.AutoLaunchProfile;
         SyncDomainsWithUI = settings.SyncDomainsWithUI;
         DefaultProfileFileName = settings.DefaultProfileFileName; // Дефолтный профиль для триггеров
@@ -1517,23 +1938,28 @@ public partial class MainViewModel : ObservableObject
         AiExplorationPermil = settings.Ai.ExplorationRatePermil;
         AiAutoDeleteBelowScore = settings.Ai.AutoDeleteBelowScore;
 
-        // TG Proxy — сбрасываем устаревшие дефолты
+        // TG Proxy: нормализуем только отсутствующие/недопустимые значения, пользовательские
+        // настройки сохраняем без миграций по совпадению с прежними значениями по умолчанию.
         TgProxyHost = string.IsNullOrWhiteSpace(settings.TgProxy.Host) || settings.TgProxy.Host == "0.0.0.0" ? "127.0.0.1" : settings.TgProxy.Host;
-        TgProxyPort = (settings.TgProxy.Port is 0 or 1080 or 3128 or 2080) ? "1443" : settings.TgProxy.Port.ToString();
+        // Любой допустимый порт может быть выбран пользователем. Не мигрируем 1080/3128/2080:
+        // они валидны для встроенного listener, и такая миграция теряла пользовательский порт
+        // при каждом перезапуске (issue #108).
+        TgProxyPort = settings.TgProxy.Port is >= 1 and <= 65535
+            ? settings.TgProxy.Port.ToString()
+            : "1443";
         TgProxySecret = settings.TgProxy.Secret;
         TgProxyDomain = settings.TgProxy.Domain;
         TgProxyVerbose = settings.TgProxy.Verbose;
         TgProxyPreferIPv4 = settings.TgProxy.PreferIPv4;
         const string defaultTgProxyDcIps = "4:149.154.167.220";
-        const string legacyTgProxyDcIps = "2:149.154.167.220\n4:149.154.167.220";
         string savedTgProxyDcIps = (settings.TgProxy.DcIps ?? string.Empty)
             .Replace("\r\n", "\n", StringComparison.Ordinal)
             .Replace('\r', '\n')
             .Trim();
+        // Пустое значение заменяем настройкой по умолчанию, пользовательское сохраняем.
         TgProxyDcIps = string.IsNullOrWhiteSpace(savedTgProxyDcIps)
-            || string.Equals(savedTgProxyDcIps, legacyTgProxyDcIps, StringComparison.OrdinalIgnoreCase)
             ? defaultTgProxyDcIps
-            : settings.TgProxy.DcIps;
+            : savedTgProxyDcIps;
         TgProxyCfEnabled = settings.TgProxy.CfProxyEnabled;
         // Migrate the previous defaults: direct Telegram routes are faster for media,
         // while Cloudflare remains available as a fallback.
@@ -1541,6 +1967,7 @@ public partial class MainViewModel : ObservableObject
             && settings.TgProxy.BufKb == 256
             && settings.TgProxy.CfProxyPriority;
         TgProxyCfPriority = legacyTgProxyDefaults ? false : settings.TgProxy.CfProxyPriority;
+        TgProxyCfUsePlainWebSocket = settings.TgProxy.CfUsePlainWebSocket;
         TgProxyCfDomainEnabled = settings.TgProxy.CfDomainEnabled;
         TgProxyCfDomain = settings.TgProxy.CfDomain;
         TgProxyCfWorkerDomains = settings.TgProxy.CfWorkerDomains;
@@ -1587,14 +2014,13 @@ public partial class MainViewModel : ObservableObject
             CustomExcludeFileDomains = _hostlistExclusions.ExcludeFileDomains.ToList(),
             AutoUpdateEnabled = AutoUpdateEnabled,
             AutoStartEnabled = AutoStartEnabled,
+            EngineUpdatesAllowUnlistedVersions = EngineUpdatesAllowUnlistedVersions,
             MinimizeToTray = MinimizeToTray,
             StartupWindowMode = StartupWindowMode,
             // ═══ v1.7.0: UI-Redesign ═══
             SimpleMode = SimpleMode,
             // ═══ v1.6.0: Крестик сворачивает в трей ═══
             CloseToTray = CloseToTray,
-            RememberAdminChoice = RememberAdminChoice,
-            AdminChoiceContinueWithout = _adminChoiceContinueWithout,
             // ═══════════════════════════════════════
             GameFilterProtocol = GameFilterProtocol,
             ShowProfileSwitchWarning = ShowProfileSwitchWarning,
@@ -1622,6 +2048,7 @@ public partial class MainViewModel : ObservableObject
                 DcIps = TgProxyDcIps,
                 CfProxyEnabled = TgProxyCfEnabled,
                 CfProxyPriority = TgProxyCfPriority,
+                CfUsePlainWebSocket = TgProxyCfUsePlainWebSocket,
                 CfDomainEnabled = TgProxyCfDomainEnabled,
                 CfDomain = TgProxyCfDomain,
                 CfWorkerDomains = TgProxyCfWorkerDomains,
@@ -1691,7 +2118,7 @@ public partial class MainViewModel : ObservableObject
         var editorVm = new StrategyEditorViewModel(filePath, onSaved: name =>
         {
             AddToRecentLogs($"✅ Стратегия сохранена: {name}");
-            LoadProfiles();
+        LoadProfiles();
         });
 
         var editorWindow = new StrategyEditorWindow { DataContext = editorVm, Owner = Application.Current.MainWindow };
@@ -1730,8 +2157,7 @@ public partial class MainViewModel : ObservableObject
             var backupPath = profile.FullPath + ".bak";
             if (File.Exists(backupPath))
                 File.Delete(backupPath);
-
-            LoadProfiles();
+        LoadProfiles();
             AddToRecentLogs($"🗑 Копия стратегии удалена: {profile.DisplayName}");
         }
         catch (Exception ex)
@@ -2122,10 +2548,22 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+
+    /// <summary>Есть ли UI-поток (в тестах и CLI приложения нет).</summary>
+    private static bool HasUiDispatcher => Application.Current?.Dispatcher is not null;
+
     // ── Cleanup ──
     public void Cleanup()
     {
+        // ═══ Ревью 10: последовательность завершения вызывает очистку сама, а тот же метод вызывается
+        // ещё и при закрытии окна — повторный вызов не должен трогать уже освобождённые ресурсы. ═══
+        if (_isCleaningUp)
+            return;
+
         _isCleaningUp = true;
+        // ═══ v1.7.2 (ревью): приложение завершается — автоматические перезапуски защиты запрещены,
+        // иначе отложенный callback мог поднять winws.exe уже после закрытия окна.
+        _protectionLifecycle.MarkShutdown();
         DisposeProfileWatcher();
         if (_orchestrator.IsRunning)
             _orchestrator.Stop();

@@ -29,7 +29,8 @@ public static class AutoStartService
 
             if (enabled)
             {
-                var exePath = Environment.ProcessPath ?? System.Reflection.Assembly.GetEntryAssembly()?.Location ?? "";
+                // Path-помощник: Assembly.Location в single-file всегда пуст (IL3000).
+                var exePath = FluxRoute.Core.Helpers.AppPathResolver.ExecutablePath;
                 if (!string.IsNullOrEmpty(exePath))
                     key.SetValue(AppName, $"\"{exePath}\" --minimized");
             }
