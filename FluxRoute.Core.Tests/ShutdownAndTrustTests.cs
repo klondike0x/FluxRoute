@@ -92,27 +92,34 @@ public sealed class ApplicationShutdownCoordinatorTests
     {
         var lockPath = NewLockPath();
         var activationName = NewActivationName();
-        var first = new SingleInstanceCoordinator(lockPath, activationName, acquireTimeoutMs: 300);
+        using var first = new SingleInstanceCoordinator(lockPath, activationName, acquireTimeoutMs: 300);
         Assert.True(first.TryAcquire());
 
         var hostStopped = false;
+        var hostStopStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowHostStopToFinish = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var coordinator = new ApplicationShutdownCoordinator(
             () => Task.CompletedTask,
             async () =>
             {
-                await Task.Delay(150);
+                hostStopStarted.SetResult(true);
+                await allowHostStopToFinish.Task;
                 hostStopped = true;
             },
             first.Release);
 
-        // Пока идёт завершение, вторая копия не может занять единственный экземпляр.
         var run = coordinator.RunAsync();
-        using (var duringShutdown = new SingleInstanceCoordinator(lockPath, activationName, acquireTimeoutMs: 100))
+        try
         {
-            Assert.False(duringShutdown.TryAcquire());
+            await hostStopStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using var duringShutdown = new SingleInstanceCoordinator(lockPath, activationName);
+            Assert.False(duringShutdown.TryAcquire(timeoutMs: 0));
         }
-
-        await run;
+        finally
+        {
+            allowHostStopToFinish.SetResult(true);
+            await run;
+        }
 
         using var afterShutdown = new SingleInstanceCoordinator(lockPath, activationName, acquireTimeoutMs: 300);
         Assert.True(hostStopped);
