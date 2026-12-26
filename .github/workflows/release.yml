@@ -152,6 +152,9 @@ jobs:
         # actions/checkout v5.0.0
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
+          # A checkout by tag can fetch the event's commit SHA into the tag ref.
+          # Keep the annotated tag from the remote for signature verification.
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Download unsigned release bundle
