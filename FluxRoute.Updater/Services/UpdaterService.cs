@@ -102,9 +102,22 @@ public sealed partial class UpdaterService : IUpdaterService
     [GeneratedRegex(@"^set\s+""?LOCAL_VERSION=([^""]+)""?", RegexOptions.IgnoreCase)]
     private static partial Regex LocalVersionRegex();
 
+    [GeneratedRegex(@"^(?:[2-9]|[1-9][0-9]+)\.")]
+    private static partial Regex Zapret2ReleaseRegex();
+
     /// <summary>Нормализует версию: убирает префикс 'v', пробелы, приводит к lower</summary>
     private static string NormalizeVersion(string version)
         => version.Trim().TrimStart('v', 'V').Trim().ToLowerInvariant();
+
+    public static bool IsNewerEngineVersion(string installed, string candidate)
+    {
+        var local = NormalizeVersion(installed);
+        var remote = NormalizeVersion(candidate);
+        if (Version.TryParse(local, out var localVersion) && Version.TryParse(remote, out var remoteVersion))
+            return remoteVersion > localVersion;
+
+        return !Zapret2ReleaseRegex().IsMatch(local) && !string.Equals(local, remote, StringComparison.Ordinal);
+    }
 
     /// <summary>
     /// Читает текущую версию — сначала version.txt (записывается нашим апдейтером),
@@ -160,7 +173,7 @@ public sealed partial class UpdaterService : IUpdaterService
         if (release is null) return (null, error);
 
         var local = GetLocalVersion(engineDir);
-        if (local == NormalizeVersion(release.Version)) return (null, null);
+        if (!IsNewerEngineVersion(local, release.Version)) return (null, null);
 
         return (release, null);
     }
@@ -198,6 +211,22 @@ public sealed partial class UpdaterService : IUpdaterService
         var remoteVersion = raw.Trim();
         // ═══════════════════════════════════════════════════════════════
 
+        var packaged = PackagedFlowsealRelease.Current;
+        if (Zapret2ReleaseRegex().IsMatch(NormalizeVersion(remoteVersion))
+            || EngineUpdateIntegrityPolicy.VersionsMatch(remoteVersion, packaged.Pin.Version)
+            || (Version.TryParse(NormalizeVersion(remoteVersion), out var remote)
+                && Version.TryParse(packaged.Pin.Version, out var pinned) && remote < pinned))
+        {
+            _logger?.LogInformation("Flowseal: используем закреплённый релиз {Version} для канала zapret1 (версия источника: {RemoteVersion}).",
+                packaged.Pin.Version, remoteVersion);
+            return (new UpdateInfo
+            {
+                Version = packaged.Pin.Version,
+                DownloadUrl = packaged.Source,
+                ReleaseNotes = "Совместимый релиз Flowseal Zapret 1 из доверенного списка."
+            }, null);
+        }
+
         var zipUrl = string.Format(ZipUrlTemplate, remoteVersion);
 
         return (new UpdateInfo
@@ -216,6 +245,13 @@ public sealed partial class UpdaterService : IUpdaterService
         Action<string> onProgress,
         CancellationToken ct = default)
     {
+        if (Zapret2ReleaseRegex().IsMatch(NormalizeVersion(update.Version)))
+        {
+            _logger?.LogWarning("Версия Flowseal {Version} несовместима с каналом zapret1.", update.Version);
+            onProgress($"❌ Flowseal {update.Version} использует zapret2. Этот раздел обновляет движок zapret1.");
+            return false;
+        }
+
         var tempZip     = Path.Combine(Path.GetTempPath(), "fluxroute_update.zip");
         var tempExtract = Path.Combine(Path.GetTempPath(), "fluxroute_update_extract");
         var stagingDir  = Path.Combine(engineDir, StagingDirName);
@@ -246,7 +282,7 @@ public sealed partial class UpdaterService : IUpdaterService
             onProgress($"🔒 SHA-256: {hash}");
 
             // ═══ v1.7.2 (ревью 2, блокер 3): доверенный хеш. Пин из сборки релиза
-            // (engine/flowseal-pin.txt) либо ранее сохранённый хеш этой версии; первая загрузка
+            // либо ранее сохранённый хеш этой версии; первая загрузка
             // новой версии фиксируется после успешной установки (TOFU). ═══
             var integrity = EvaluateEngineIntegrity(engineDir, update.Version, hash, onProgress);
             if (!integrity.Accepted)
@@ -409,7 +445,10 @@ public sealed partial class UpdaterService : IUpdaterService
         string actualHash,
         Action<string> onProgress)
     {
-        var bundledPin = EnginePinFile.TryRead(engineDir);
+        var packagedPin = PackagedFlowsealRelease.Current.Pin;
+        var bundledPin = EngineUpdateIntegrityPolicy.VersionsMatch(packagedPin.Version, version)
+            ? packagedPin
+            : EnginePinFile.TryRead(engineDir);
         var knownPin = _enginePinStore.GetPin(version);
         var allowUnlisted = _getAllowUnlistedEngineVersions?.Invoke() ?? false;
         var result = EngineUpdateIntegrityPolicy.Decide(version, actualHash, bundledPin, knownPin, allowUnlisted);

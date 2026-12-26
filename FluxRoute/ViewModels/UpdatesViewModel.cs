@@ -147,10 +147,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
         ReleaseNotes = latest.ReleaseNotes;
 
         var local = _updater.GetLocalVersion(EngineDir);
-        var isOutdated = !string.Equals(
-            local,
-            latest.Version.Trim().TrimStart('v', 'V').Trim(),
-            StringComparison.OrdinalIgnoreCase);
+        var isOutdated = UpdaterService.IsNewerEngineVersion(local, latest.Version);
 
         if (!isOutdated)
         {
@@ -190,6 +187,9 @@ public sealed partial class UpdatesViewModel : ObservableObject
                     AddLog($"❌ {errMsg}");
                     return;
                 }
+
+                if (!EngineUpdateIntegrityPolicy.VersionsMatch(_updater.GetLocalVersion(EngineDir), latest.Version))
+                    return;
 
                 if (!CustomDialog.Show(
                     "🔄 Принудительное обновление",

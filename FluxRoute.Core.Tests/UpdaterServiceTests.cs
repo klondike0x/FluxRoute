@@ -189,6 +189,80 @@ public sealed class UpdaterServiceTests : IDisposable
         Assert.Contains("1.9.7b", update.DownloadUrl);
     }
 
+    [Theory]
+    [InlineData("2.0.0")]
+    [InlineData(" v2.0.0 ")]
+    [InlineData("1.10.2")]
+    public async Task CheckForUpdateAsync_ReturnsPinnedZapret1Upgrade(string upstreamVersion)
+    {
+        File.WriteAllText(Path.Combine(_tempDir, "version.txt"), "1.10.2");
+        var handler = CreateHandlerMock((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(upstreamVersion)
+        }));
+        var (service, _) = CreateServiceWithMockFactory(handler, HttpClientNames.Updater);
+
+        var (update, error) = await service.CheckForUpdateAsync(_tempDir);
+
+        Assert.Null(error);
+        Assert.NotNull(update);
+        Assert.Equal("1.10.4", update.Version);
+        Assert.EndsWith("/1.10.4/zapret-discord-youtube-1.10.4.zip", update.DownloadUrl);
+    }
+
+    [Theory]
+    [InlineData("1.10.4")]
+    [InlineData("2.0.0")]
+    public async Task CheckForUpdateAsync_DoesNotOfferPinnedVersionOverSameOrNewerVersion(string installedVersion)
+    {
+        File.WriteAllText(Path.Combine(_tempDir, "version.txt"), installedVersion);
+        var handler = CreateHandlerMock((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("2.0.0")
+        }));
+        var (service, _) = CreateServiceWithMockFactory(handler, HttpClientNames.Updater);
+
+        var (update, error) = await service.CheckForUpdateAsync(_tempDir);
+
+        Assert.Null(error);
+        Assert.Null(update);
+    }
+
+    [Fact]
+    public async Task InstallUpdateAsync_RejectsZapret2BeforeDownloadingEvenWithTofu()
+    {
+        var factory = new Mock<IHttpClientFactory>(MockBehavior.Strict);
+        var service = new UpdaterService(factory.Object);
+        service.SetAllowUnlistedEngineVersionsProvider(() => true);
+        var messages = new List<string>();
+        var update = new UpdateInfo { Version = "2.0.0" };
+
+        var installed = await service.InstallUpdateAsync(_tempDir, update, messages.Add);
+
+        Assert.False(installed);
+        Assert.Contains("использует zapret2", Assert.Single(messages));
+        factory.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task InstallUpdateAsync_UsesPackagedPinFor104WhenEngineHasOlderPin()
+    {
+        File.WriteAllText(Path.Combine(_tempDir, EnginePinFile.FileName),
+            $"version=1.10.2\nsha256={new string('a', 64)}\n");
+        var handler = CreateHandlerMock((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(new byte[1024])
+        }));
+        var (service, _) = CreateServiceWithMockFactory(handler, HttpClientNames.UpdaterDownload);
+        var messages = new List<string>();
+        var update = new UpdateInfo { Version = "1.10.4", DownloadUrl = "https://example.test/flowseal.zip" };
+
+        var installed = await service.InstallUpdateAsync(_tempDir, update, messages.Add);
+
+        Assert.False(installed);
+        Assert.Contains(messages, message => message.Contains("не совпал с зафиксированным при сборке"));
+    }
+
     [Fact]
     public async Task GetLatestReleaseAsync_EmptyVersion_ReturnsError()
     {
@@ -313,7 +387,7 @@ public sealed class UpdaterServiceTests : IDisposable
             // SourceForge возвращает версию
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("2.0.0-sf")
+                Content = new StringContent("1.10.4-sf")
             });
         });
 
@@ -323,7 +397,7 @@ public sealed class UpdaterServiceTests : IDisposable
 
         Assert.Null(error);
         Assert.NotNull(update);
-        Assert.Equal("2.0.0-sf", update!.Version);
+        Assert.Equal("1.10.4-sf", update!.Version);
         Assert.Contains("зеркало", update.ReleaseNotes); // Загружено через зеркало
         Assert.Equal(2, callCount); // Оба URL были опробованы
     }

@@ -8,6 +8,30 @@ namespace FluxRoute.Updater.Services;
 /// <param name="Sha256">SHA-256 архива релиза (нижний регистр, без разделителей).</param>
 public sealed record EnginePin(string Version, string Sha256);
 
+internal sealed record PackagedFlowsealRelease(EnginePin Pin, string Source)
+{
+    internal static PackagedFlowsealRelease Current { get; } = Load();
+
+    private static PackagedFlowsealRelease Load()
+    {
+        using var stream = typeof(PackagedFlowsealRelease).Assembly
+            .GetManifestResourceStream("FluxRoute.FlowsealPin.json")
+            ?? throw new InvalidOperationException("В сборке отсутствует пин Flowseal.");
+        using var manifest = JsonDocument.Parse(stream);
+        var root = manifest.RootElement;
+        var version = root.GetProperty("version").GetString();
+        var hash = root.GetProperty("sha256").GetString();
+        var source = root.GetProperty("source").GetString();
+        if (string.IsNullOrWhiteSpace(version) || !EngineUpdateIntegrityPolicy.IsSha256(hash)
+            || string.IsNullOrWhiteSpace(source))
+        {
+            throw new InvalidOperationException("В сборке указан некорректный пин Flowseal.");
+        }
+
+        return new PackagedFlowsealRelease(new EnginePin(version, hash!), source);
+    }
+}
+
 /// <summary>Результат проверки целостности скачанного движка.</summary>
 /// <param name="Accepted">Можно ли применять обновление.</param>
 /// <param name="ShouldRecordPin">Нужно ли зафиксировать хеш после успешной установки (TOFU).</param>
@@ -25,8 +49,8 @@ public sealed record EngineIntegrityResult(
 ///
 /// Upstream не публикует подписей, поэтому используется комбинированная модель:
 /// * версия, попавшая в релизный пакет, зафиксирована по SHA-256 при сборке
-///   (<c>engine/flowseal-pin.txt</c>, создаётся <c>installer/prepare-flowseal.ps1</c>) — при совпадении
-///   версии хеш обязан совпасть, иначе обновление отклоняется;
+///   (встроенный пин сборки или <c>engine/flowseal-pin.txt</c> для ранее поставленной версии) —
+///   при совпадении версии хеш обязан совпасть, иначе обновление отклоняется;
 /// * любая другая версия считается недоверенной и отклоняется; режим «доверие при первой загрузке»
 ///   (TOFU) включается только явной настройкой пользователя и в этом режиме фиксирует хеш первой
 ///   успешной загрузки, после чего подмена той же версии отклоняется.
