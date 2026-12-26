@@ -67,8 +67,13 @@ class VirusTotal:
         if size >= LARGE_FILE_THRESHOLD:
             url = self.request(f"{API_URL}/files/upload_url")["data"]
             address = urlsplit(url)
-            if address.scheme != "https" or address.netloc not in {"www.virustotal.com", "virustotal.com"}:
+            # The authenticated VirusTotal API supplies a one-use endpoint,
+            # which can be hosted separately from the API.
+            if (address.scheme not in {"http", "https"} or not address.hostname
+                    or address.username is not None or address.password is not None
+                    or address.port not in {None, 443}):
                 raise RuntimeError("VirusTotal returned an unexpected upload address.")
+            url = address._replace(scheme="https").geturl()
 
         boundary = uuid.uuid4().hex
         prefix = (

@@ -33,11 +33,11 @@ class VirusTotalReleaseTests(unittest.TestCase):
 
     def test_large_file_uses_upload_url_with_unchanged_file_bytes(self):
         client = VirusTotal("test-key")
-        upload_url = "https://www.virustotal.com/_ah/upload/test"
+        upload_url = "https://upload.example.com/_ah/upload/test"
 
         def request(url, *, data=None, headers=None):
             if url == f"{API_URL}/files/upload_url":
-                return {"data": upload_url}
+                return {"data": upload_url.replace("https:", "http:", 1)}
             self.assertEqual(url, upload_url)
             body = list(data)
             self.assertEqual(body[1:-1], [b"archive contents"])
@@ -52,6 +52,18 @@ class VirusTotalReleaseTests(unittest.TestCase):
             ) as mocked_request:
                 self.assertEqual(client.upload(archive), "test-analysis")
                 self.assertEqual(mocked_request.call_count, 2)
+
+    def test_large_file_rejects_an_upload_address_with_embedded_credentials(self):
+        client = VirusTotal("test-key")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            archive = Path(temp_dir, "FluxRoute-portable.zip")
+            archive.write_bytes(b"archive contents")
+            with patch("virustotal_release.LARGE_FILE_THRESHOLD", 1), patch.object(
+                client, "request", return_value={"data": "https://user@upload.example.com/test"}
+            ) as mocked_request:
+                with self.assertRaisesRegex(RuntimeError, "unexpected upload address"):
+                    client.upload(archive)
+                self.assertEqual(mocked_request.call_count, 1)
 
     def test_rejects_a_completed_analysis_with_a_different_hash(self):
         client = VirusTotal("test-key")
