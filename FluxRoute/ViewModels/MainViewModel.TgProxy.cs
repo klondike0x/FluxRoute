@@ -20,6 +20,9 @@ public partial class MainViewModel
     private bool tgProxyRunning;
 
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
+    private string tgProxyReplyStatus = "";
+
+    [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
     private bool tgProxyInstalled;
 
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
@@ -76,6 +79,10 @@ public partial class MainViewModel
     partial void OnTgProxyCfPriorityChanged(bool value) => SaveSettings();
 
     [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
+    private bool tgProxyCfUsePlainWebSocket = true;
+    partial void OnTgProxyCfUsePlainWebSocketChanged(bool value) => SaveSettings();
+
+    [CommunityToolkit.Mvvm.ComponentModel.ObservableProperty]
     private bool tgProxyCfDomainEnabled;
     partial void OnTgProxyCfDomainEnabledChanged(bool value) => SaveSettings();
 
@@ -119,7 +126,6 @@ public partial class MainViewModel
 
     public void InitializeTgProxyOnStartup()
     {
-        KillOrphanedTgProxyProcesses();
         EnsureTgProxyStateInitialized();
         if (!TgProxyAutoStartOnAppLaunch || TgProxyRunning) return;
         if (string.IsNullOrWhiteSpace(TgProxySecret))
@@ -131,39 +137,99 @@ public partial class MainViewModel
     }
 
 
-    // Remove only Python processes launched from FluxRoute's legacy tg-proxy folder.
-    // This keeps upgrades from leaving the old implementation holding port 1443.
-    private static void KillOrphanedTgProxyProcesses()
+    /// <summary>
+    /// Проверяет, не занят ли порт TG-прокси посторонним процессом, и сообщает об этом в журнал.
+    ///
+    /// ═══ Ревью 3: принудительное завершение процессов убрано. Раньше здесь перебирались все
+    /// <c>python</c>-процессы и читался их <c>MainModule</c> — обращение к модулям чужих процессов
+    /// может блокироваться (в том числе при других правах), а завершение по одному лишь пути
+    /// исполняемого файла рисковало затронуть процессы, к FluxRoute не относящиеся. ═══
+    /// </summary>
+    private async Task ReportTgProxyPortOwnerIfBusyAsync()
     {
-        string tgProxyDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tg-proxy")
-            + Path.DirectorySeparatorChar;
         try
         {
-            foreach (var process in Process.GetProcessesByName("python"))
-            {
-                try
-                {
-                    string? exePath = process.MainModule?.FileName;
-                    if (string.IsNullOrWhiteSpace(exePath)
-                        || !exePath.StartsWith(tgProxyDir, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    process.Kill(entireProcessTree: true);
-                    process.WaitForExit(2000);
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    Trace.TraceInformation($"Не удалось завершить legacy TG Proxy process: {ex.Message}");
-                }
-                finally
-                {
-                    try { process.Dispose(); } catch { }
-                }
-            }
+            if (!int.TryParse(TgProxyPort, out var port))
+                return;
+
+            var owner = await FindTcpPortOwnerAsync(port).ConfigureAwait(true);
+            if (owner is null)
+                return;
+
+            AddTgProxyLog($"⚠️ Порт {port} уже занят: {owner}.");
+            AddTgProxyLog("⚠️ Закройте программу, занявшую порт, и запустите прокси снова.");
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            Trace.TraceInformation($"Legacy TG Proxy cleanup skipped: {ex.Message}");
+            Trace.TraceInformation($"Проверка занятости порта TG Proxy пропущена: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Возвращает описание процесса, слушающего порт (например «TgWsProxy (PID 1234)»), иначе null.
+    /// PID берётся из <c>netstat -ano</c>; <c>MainModule</c> не используется (только имя процесса).
+    /// </summary>
+    internal static async Task<string?> FindTcpPortOwnerAsync(int port)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "netstat.exe",
+            Arguments = "-ano -p tcp",
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardOutput = true
+        };
+
+        using var process = Process.Start(startInfo);
+        if (process is null)
+            return null;
+
+        // ═══ Ревью 3: ограниченное ожидание и асинхронное чтение — синхронный ReadToEnd()
+        // мог блокировать поток сколь угодно долго при занятой таблице TCP. ═══
+        string output;
+        try
+        {
+            output = await process.StandardOutput.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            try { process.Kill(entireProcessTree: true); } catch { }
+            return null;
+        }
+
+        var suffix = $":{port}";
+        foreach (var line in output.Split('\n'))
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0
+                || !trimmed.StartsWith("TCP", StringComparison.OrdinalIgnoreCase)
+                || !trimmed.Contains("LISTENING", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var parts = trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 5 || !parts[1].EndsWith(suffix, StringComparison.Ordinal))
+                continue;
+
+            var pidText = parts[^1];
+            if (!int.TryParse(pidText, out var pid))
+                continue;
+
+            string name;
+            try
+            {
+                using var owner = Process.GetProcessById(pid);
+                name = owner.ProcessName;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                name = "неизвестный процесс";
+            }
+
+            return $"{name} (PID {pid})";
+        }
+
+        return null;
     }
     private void EnsureTgProxyStateInitialized()
     {
@@ -196,13 +262,23 @@ public partial class MainViewModel
     }
 
     [RelayCommand]
-    private void ToggleTgProxy()
+    private async Task ToggleTgProxyAsync()
     {
-        if (TgProxyRunning) StopTgProxy();
-        else StartTgProxy();
+        if (TgProxyRunning)
+        {
+            // ═══ Ревью 3: остановка ждёт завершения активных сессий (draining), чтобы они
+            // не меняли состояние маршрутов после Stop. ═══
+            await StopTgProxyAsync().ConfigureAwait(true);
+        }
+        else
+        {
+            StartTgProxy();
+        }
     }
 
-    private void StartTgProxy()
+    private void StartTgProxy() => _ = StartTgProxyAsync();
+
+    private async Task StartTgProxyAsync()
     {
         if (IsTgProxyDownloading)
         {
@@ -230,8 +306,13 @@ public partial class MainViewModel
             ? Math.Clamp(poolSize, 1, 64)
             : 16;
 
-        var server = new TgWsProxyServer();
+        // Клиент DoH приходит из DI (именованный HttpClient), а не создаётся внутри резолвера.
+        var server = new TgWsProxyServer(_httpClientFactory);
         server.Log += AppendTgLog;
+        server.FirstResponse += details => Application.Current?.Dispatcher.BeginInvoke(() =>
+        {
+            if (_tgWsProxy == server) TgProxyReplyStatus = $"Первый ответ в последней подтверждённой сессии: {details}";
+        });
         try
         {
             server.Start(new TgWsProxyOptions
@@ -242,6 +323,7 @@ public partial class MainViewModel
                 DataCenterTargets = targets,
                 CloudflareEnabled = TgProxyCfEnabled,
                 CloudflarePriority = TgProxyCfPriority,
+                CfUsePlainWebSocket = TgProxyCfUsePlainWebSocket,
                 CloudflareDomainEnabled = TgProxyCfDomainEnabled,
                 CloudflareDomain = TgProxyCfDomain.Trim(),
                 CloudflareWorkerDomains = ParseDomainList(TgProxyCfWorkerDomains),
@@ -251,6 +333,7 @@ public partial class MainViewModel
                 Verbose = TgProxyVerbose
             });
             _tgWsProxy = server;
+            TgProxyReplyStatus = "Ответов от маршрутов пока нет";
             TgProxyRunning = true;
             AddTgProxyLog("▶ TG WS Proxy запущен (встроенный C#)");
             AddTgProxyLog($"Слушает: {TgProxyHost}:{port}");
@@ -259,19 +342,42 @@ public partial class MainViewModel
         {
             server.Dispose();
             AddTgProxyLog($"❌ Ошибка запуска TG WS Proxy: {ex.Message}");
+
+            // ═══ Ревью 3: диагностика занятого порта выполняется только при сбое запуска,
+            // а не при старте приложения (раньше это запускало netstat в конструкторе VM). ═══
+            await ReportTgProxyPortOwnerIfBusyAsync().ConfigureAwait(true);
         }
     }
 
-    private void StopTgProxy()
+    /// <summary>
+    /// Останавливает прокси и ограниченно ждёт завершения активных сессий (ревью 3).
+    /// </summary>
+    private async Task StopTgProxyAsync()
     {
-        try { _tgWsProxy?.Dispose(); }
-        catch (Exception ex) { AddTgProxyLog($"⚠ Ошибка остановки: {ex.Message}"); }
-        finally
+        var server = _tgWsProxy;
+        _tgWsProxy = null;
+        TgProxyReplyStatus = "";
+        TgProxyRunning = false;
+
+        if (server is null)
+            return;
+
+        try
         {
-            _tgWsProxy = null;
-            TgProxyRunning = false;
+            // ═══ Ревью 4: StopAsync дожидается draining сессий и только затем освобождает
+            // DNS-резолвер (disposeAfterStop) — раньше Dispose() освобождал его сразу. ═══
+            await server.StopAsync(disposeAfterStop: true).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            AddTgProxyLog($"⚠ Ошибка остановки: {ex.Message}");
         }
     }
+
+    private void StopTgProxy() => _ = StopTgProxyAsync();
+
+    /// <summary>Останавливает TG-прокси и дожидается завершения сессий (используется при выходе).</summary>
+    public Task StopTgProxyOnExitAsync() => StopTgProxyAsync();
 
     [RelayCommand]
     private Task CheckTgProxyUpdates()

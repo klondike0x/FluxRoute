@@ -222,6 +222,72 @@ public sealed class AppUpdaterServiceTests
 
         Assert.Equal("https://example.test/portable.zip", url);
     }
+    // ── Проверка целостности скачанного пакета (ревью 1.7.2) ──
+
+    [Fact]
+    public async Task DownloadAndApplyAsync_WhenManifestHashMismatches_RefusesToApply()
+    {
+        var artifact = new byte[4096];
+        var factory = CreateFactory(uri =>
+        {
+            if (uri.AbsolutePath.EndsWith("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+            {
+                var manifest = $"{new string('0', 64)}  FluxRoute-v1.7.2-portable.zip";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(manifest, Encoding.UTF8)
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(artifact)
+            });
+        });
+
+        var svc = new TestableAppUpdaterService(factory, CurrentVersion) { InstallerInstallation = false };
+        var update = new AppUpdateInfo
+        {
+            Version = "1.7.2",
+            TagName = "v1.7.2",
+            DownloadUrl = "https://example.test/FluxRoute-v1.7.2-portable.zip"
+        };
+
+        var (success, error) = await svc.DownloadAndApplyAsync(update, _ => { });
+
+        Assert.False(success);
+        Assert.Contains("целостности", error!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DownloadAndApplyAsync_WhenManifestIsMissing_RefusesToApply()
+    {
+        var artifact = new byte[4096];
+        var factory = CreateFactory(uri =>
+        {
+            if (uri.AbsolutePath.EndsWith("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(artifact)
+            });
+        });
+
+        var svc = new TestableAppUpdaterService(factory, CurrentVersion) { InstallerInstallation = false };
+        var update = new AppUpdateInfo
+        {
+            Version = "1.7.2",
+            TagName = "v1.7.2",
+            DownloadUrl = "https://example.test/FluxRoute-v1.7.2-portable.zip"
+        };
+
+        var (success, error) = await svc.DownloadAndApplyAsync(update, _ => { });
+
+        Assert.False(success);
+        Assert.Contains("целостность", error!, StringComparison.OrdinalIgnoreCase);
+    }
+
     // ── Helper methods ──
 
     private static HttpResponseMessage MakeJsonResponse(HttpStatusCode status, string json)

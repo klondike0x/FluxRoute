@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- The self-contained single-file graph also includes RID and ILLink dependencies. -->
+    <NuGetLockFilePath Condition="'$(FluxRouteReleaseRestore)' == 'true'">$(MSBuildProjectDirectory)/packages.win-x64.lock.json</NuGetLockFilePath>
+  </PropertyGroup>
+</Project>

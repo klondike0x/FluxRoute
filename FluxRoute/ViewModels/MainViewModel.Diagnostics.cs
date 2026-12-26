@@ -58,6 +58,7 @@ public partial class MainViewModel
             sb.AppendLine();
             sb.AppendLine("── Системный лог ──");
             foreach (var line in Logs) sb.AppendLine(line);
+            sb.Append(BuildZapretLogSection(ZapretLogs));
             sb.AppendLine();
             sb.AppendLine("── Лог оркестратора ──");
             foreach (var line in OrchestratorLogs) sb.AppendLine(line);
@@ -98,6 +99,10 @@ public partial class MainViewModel
                 writer.WriteLine(new string('─', 60));
                 foreach (var line in Logs) writer.WriteLine(line);
             }
+
+            var zapretLogEntry = zip.CreateEntry("zapret_log.txt");
+            using (var writer = new StreamWriter(zapretLogEntry.Open(), Encoding.UTF8))
+                writer.Write(BuildZapretLogSection(ZapretLogs));
 
             var orchEntry = zip.CreateEntry("orchestrator_log.txt");
             using (var writer = new StreamWriter(orchEntry.Open(), Encoding.UTF8))
@@ -180,9 +185,9 @@ public partial class MainViewModel
     {
         try
         {
-            var asm = Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly();
-            var filePath = asm.Location;
-            if (File.Exists(filePath))
+            // Assembly.Location в single-file публикации пуст (IL3000) — берём путь процесса.
+            var filePath = Core.Helpers.AppPathResolver.ExecutablePath;
+            if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
             {
                 var lastWrite = File.GetLastWriteTime(filePath);
                 return lastWrite.ToString("yyyy-MM-dd HH:mm");
@@ -228,7 +233,12 @@ public partial class MainViewModel
         foreach (var kv in batMap.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
             Profiles.Add(new ProfileItem { FileName = kv.Key, DisplayName = Path.GetFileNameWithoutExtension(kv.Key), FullPath = kv.Value, IsUserCopy = IsUserCopyFileName(kv.Key) });
 
-                try
+        // ═══ v1.7.2 (issue #99): перезагрузка списка стратегий пересоздаёт элементы Profiles,
+        // поэтому присваивание SelectedProfile идёт с подавлением: иначе каждый LoadProfiles при
+        // работающей защите выглядел как «пользователь сменил стратегию» и запускал Stop(); Start();
+        // Строку подавления удалили вместе с системой модов (cf8d6e4) — цикл перезапусков вернулся.
+        _suppressProfileWarning = true;
+        try
         {
             if (currentFileName is not null)
                 SelectedProfile = Profiles.FirstOrDefault(p => p.FileName == currentFileName) ?? Profiles.FirstOrDefault();
@@ -331,6 +341,17 @@ public partial class MainViewModel
     private string BuildDiagnosticsText() =>
         Diagnostics.BuildDiagnosticsText(AppVersion, StatusText, RunningScriptName, PidText, UptimeText, OrchestratorRunning);
 
+    internal static string BuildZapretLogSection(IEnumerable<string> lines)
+    {
+        ArgumentNullException.ThrowIfNull(lines);
+        var builder = new StringBuilder();
+        builder.AppendLine("── Лог Zapret / WinDivert ──");
+        foreach (var line in lines)
+            builder.AppendLine(line);
+        builder.AppendLine();
+        return builder.ToString();
+    }
+
     // ══════════════════════════════════════════════════════════════
     //  ▶ EXTENDED DIAGNOSTICS (кнопка на вкладке "Диагностика")
     //  Повторяет логику service.bat → пункт 10 (Run Diagnostics)
@@ -383,11 +404,11 @@ public partial class MainViewModel
 
         try
         {
-            await Task.Run(() =>
+            await Task.Run(async () =>
             {
                 // ── 1. Base Filtering Engine ────────────────────────────────
                 Diag("▶ Base Filtering Engine");
-                var bfeOut = RunHiddenCmd("sc query BFE");
+                var bfeOut = await RunHiddenCmdAsync("sc query BFE");
                 if (bfeOut.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
                     Diag("  ✅ Base Filtering Engine check passed");
                 else if (bfeOut.Contains("1060") || bfeOut.Contains("does not exist", StringComparison.OrdinalIgnoreCase))
@@ -427,7 +448,7 @@ public partial class MainViewModel
 
                 // ── 3. TCP Timestamps ──────────────────────────────────────
                 Diag("▶ TCP Timestamps");
-                var tcpOut = RunHiddenCmd("netsh interface tcp show global");
+                var tcpOut = await RunHiddenCmdAsync("netsh interface tcp show global");
                 var tcpEnabled = tcpOut.Split('\n', '\r')
                     .Any(l => (l.Contains("timestamps", StringComparison.OrdinalIgnoreCase) ||
                                l.Contains("Метки времени", StringComparison.OrdinalIgnoreCase) ||
@@ -448,8 +469,8 @@ public partial class MainViewModel
                     }
                     else
                     {
-                        RunHiddenCmd("netsh interface tcp set global timestamps=enabled");
-                        var check = RunHiddenCmd("netsh interface tcp show global");
+                        await RunHiddenCmdAsync("netsh interface tcp set global timestamps=enabled");
+                        var check = await RunHiddenCmdAsync("netsh interface tcp show global");
                         var nowOn = check.Split('\n', '\r')
                             .Any(l => (l.Contains("timestamps", StringComparison.OrdinalIgnoreCase) ||
                                        l.Contains("Метки времени", StringComparison.OrdinalIgnoreCase) ||
@@ -464,7 +485,7 @@ public partial class MainViewModel
 
                 // ── 4. AdGuard process ─────────────────────────────────────
                 Diag("▶ AdGuard");
-                var adguardOut = RunHiddenCmd("tasklist /FI \"IMAGENAME eq AdguardSvc.exe\"");
+                var adguardOut = await RunHiddenCmdAsync("tasklist /FI \"IMAGENAME eq AdguardSvc.exe\"");
                 if (adguardOut.Contains("AdguardSvc.exe", StringComparison.OrdinalIgnoreCase))
                 {
                     Diag("  ❌ [X] Adguard process found. Adguard may cause problems with Discord");
@@ -474,7 +495,7 @@ public partial class MainViewModel
                 Diag("");
 
                 // ── 5-8. Службы (один раз получаем список) ─────────────────
-                var allServices = RunHiddenCmd("sc query state= all", 8000);
+                var allServices = await RunHiddenCmdAsync("sc query state= all", 8000);
 
                 Diag("▶ Killer Network Services");
                 Diag(allServices.Split('\n', '\r').Any(l => l.Contains("Killer", StringComparison.OrdinalIgnoreCase))
@@ -567,7 +588,7 @@ public partial class MainViewModel
                 var foundConflicts = new List<string>();
                 foreach (var svc in conflicts)
                 {
-                    var o = RunHiddenCmd($"sc query {svc}");
+                    var o = await RunHiddenCmdAsync($"sc query {svc}");
                     if (o.Contains("SERVICE_NAME", StringComparison.OrdinalIgnoreCase) ||
                         o.Contains("RUNNING", StringComparison.OrdinalIgnoreCase) ||
                         o.Contains("STOPPED", StringComparison.OrdinalIgnoreCase))
@@ -640,7 +661,7 @@ public partial class MainViewModel
     // ══════════════════════════════════════════════════════════════
     private void Diag(string message)
     {
-        Application.Current?.Dispatcher.Invoke(() => ExtendedDiagnosticsResults.Add(message));
+        _ = Application.Current?.Dispatcher.InvokeAsync(() => ExtendedDiagnosticsResults.Add(message));
     }
 
     /// <summary>
@@ -653,7 +674,7 @@ public partial class MainViewModel
     /// Повторяет поведение service.bat: chcp 437 перед каждой командой,
     /// чтобы системные утилиты (netsh, sc, tasklist) выводили на английском.
     /// </summary>
-    private static string RunHiddenCmd(string cmd, int timeoutMs = 5000)
+    private static async Task<string> RunHiddenCmdAsync(string cmd, int timeoutMs = 5000)
     {
         EnsureCodePagesRegistered();
 
@@ -694,14 +715,20 @@ public partial class MainViewModel
             var outputTask = p.StandardOutput.ReadToEndAsync();
             var errorTask = p.StandardError.ReadToEndAsync();
 
-            if (!p.WaitForExit(timeoutMs))
+            // ═══ Ревью 3: без .Result/.Wait() — ожидание и чтение потоков через await (AGENTS 02-ASYNC). ═══
+            try
+            {
+                await p.WaitForExitAsync().WaitAsync(TimeSpan.FromMilliseconds(timeoutMs)).ConfigureAwait(true);
+            }
+            catch (TimeoutException)
             {
                 try { p.Kill(entireProcessTree: true); } catch { }
                 return "";
             }
 
-            var output = outputTask.Result;
-            var error = errorTask.Result;
+            // ═══ Ревью 3: без .Result (AGENTS 02-ASYNC) — процесс уже завершён, читаем потоки асинхронно. ═══
+            var output = await outputTask.ConfigureAwait(true);
+            var error = await errorTask.ConfigureAwait(true);
 
             if (string.IsNullOrWhiteSpace(output) && !string.IsNullOrWhiteSpace(error))
                 return $"[STDERR] {error.Trim()}";

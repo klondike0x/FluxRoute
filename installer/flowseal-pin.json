@@ -1,0 +1,9 @@
+{
+  "version": "1.10.4",
+  "sha256": "291af673bd0238506f9548e0e94ca0abf244000f4c9a06960544fb01c5f97b34",
+  "sizeBytes": 1518649,
+  "assetName": "zapret-discord-youtube-1.10.4.zip",
+  "source": "https://github.com/Flowseal/zapret-discord-youtube/releases/download/1.10.4/zapret-discord-youtube-1.10.4.zip",
+  "pinnedAt": "2026-12-26",
+  "note": "Зафиксированный движок Flowseal: версия, имя архива и SHA-256 официального релиза на GitHub. Сборка релиза проверяет хеш скачанного архива и падает при расхождении (installer/prepare-flowseal.ps1). Обновление пина — осознанное действие: поменяйте version/sha256/sizeBytes/assetName/source, запустите сборку и убедитесь, что защита запускается."
+}

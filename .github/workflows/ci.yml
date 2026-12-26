@@ -24,6 +24,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      - name: Test release scripts
+        run: python -m unittest discover -s .github/scripts
+
       - name: Set up .NET 10
         uses: actions/setup-dotnet@v5
         with:

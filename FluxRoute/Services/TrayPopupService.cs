@@ -31,7 +31,8 @@ public sealed class TrayPopupService : ITrayPopupService
             exitApplication: RequestExitApplication,
             restartProtection: RequestRestartProtection)
         {
-            Version = $"v{typeof(App).Assembly.GetName().Version?.ToString(3) ?? "1.7.1"}"
+            // ═══ Ревью 3: без зашитого fallback-номера версии — берём версию сборки. ═══
+            Version = $"v{typeof(App).Assembly.GetName().Version?.ToString(3) ?? "0.0.0"}"
         };
     }
 

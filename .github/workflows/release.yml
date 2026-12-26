@@ -5,10 +5,15 @@ on:
     tags:
       - 'v*'
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build Windows artifacts
     runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     outputs:
@@ -16,45 +21,54 @@ jobs:
       tag: ${{ steps.version.outputs.TAG }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        # actions/checkout v5.0.0
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v5
+        # actions/setup-dotnet v5.0.0
+        uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d
         with:
-          dotnet-version: 10.0.x
-      - name: Cache NuGet packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
-          restore-keys: |
-            nuget-${{ runner.os }}-
+          global-json-file: global.json
+      - name: Verify pinned SDK
+        run: |
+          $expected = (Get-Content -LiteralPath .\global.json -Raw | ConvertFrom-Json).sdk.version
+          $actual = dotnet --version
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) { throw "SDK mismatch: expected $expected, got $actual." }
       - name: Read version from csproj
         id: version
         shell: pwsh
         run: |
           [xml]$csproj = Get-Content .\FluxRoute\FluxRoute.csproj
-          $ver = $csproj.Project.PropertyGroup.Version
+          $ver = @($csproj.Project.PropertyGroup.Version)[0]
+          if ($ver -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release version.' }
           "VERSION=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "TAG=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Verify tag matches version
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $expectedTag = "v${{ steps.version.outputs.VERSION }}"
-          $actualTag = "${{ github.ref_name }}"
-          if ($actualTag -ne $expectedTag) { throw "Tag mismatch: $actualTag != $expectedTag" }
+          $actualTag = $env:RELEASE_TAG
+          if ($actualTag -cne $expectedTag) { throw "Tag mismatch: $actualTag != $expectedTag" }
       - name: Restore solution
-        run: dotnet restore .\FluxRoute.slnx
+        run: dotnet restore .\FluxRoute.slnx --locked-mode
       - name: Run tests
         run: dotnet test .\FluxRoute.slnx --configuration Release --no-restore
       - name: Publish win-x64
-        run: dotnet publish .\FluxRoute\FluxRoute.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o .\publish
+        run: |
+          dotnet restore .\FluxRoute\FluxRoute.csproj -r win-x64 -p:SelfContained=true -p:PublishSingleFile=true -p:FluxRouteReleaseRestore=true --locked-mode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet publish .\FluxRoute\FluxRoute.csproj -c Release -r win-x64 --self-contained true --no-restore -p:PublishSingleFile=true -p:ContinuousIntegrationBuild=true -p:Deterministic=true "-p:PathMap=$((Get-Location).Path)=/_" -p:DebugType=none -o .\publish
       - name: Bundle official Flowseal engine
         shell: pwsh
         run: .\installer\prepare-flowseal.ps1 -PublishDir .\publish
       - name: Build Installer
         shell: pwsh
+        env:
+          SOURCE_DATE_EPOCH: '946684800'
         run: |
           $programFilesX86 = (Get-Item Env:'ProgramFiles(x86)').Value
           $isccCandidates = @(
@@ -62,14 +76,47 @@ jobs:
             (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
           )
           $iscc = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-          if (-not $iscc) { choco install innosetup --no-progress --yes; $iscc = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1 }
+          if (-not $iscc) {
+            $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+            Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup
+            if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
+              throw 'Inno Setup installer SHA-256 mismatch.'
+            }
+            $install = Start-Process -FilePath $setup -ArgumentList '/ALLUSERS', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+            if ($install.ExitCode -ne 0) { throw "Inno Setup installation failed: $($install.ExitCode)." }
+            $iscc = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          }
           if (-not $iscc) { throw 'Inno Setup compiler was not found.' }
+          # ISCC does not read SOURCE_DATE_EPOCH; use it to normalize the files it embeds.
+          $timestamp = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_DATE_EPOCH).UtcDateTime
+          Get-ChildItem .\publish -Recurse -File -Force | ForEach-Object { $_.LastWriteTimeUtc = $timestamp }
           & $iscc "/DAppVersion=${{ steps.version.outputs.VERSION }}" .\installer\FluxRoute.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
       - name: Create Portable ZIP
         shell: pwsh
         run: |
-          Compress-Archive -Path .\publish\* -DestinationPath ".\FluxRoute-${{ steps.version.outputs.TAG }}-portable.zip" -Force
+          $root = (Resolve-Path .\publish).Path
+          [string[]]$paths = Get-ChildItem $root -Recurse -File -Force | ForEach-Object {
+            [IO.Path]::GetRelativePath($root, $_.FullName).Replace('\', '/')
+          }
+          [Array]::Sort($paths, [StringComparer]::Ordinal)
+          $zip = [IO.Compression.ZipFile]::Open((Join-Path $PWD.Path 'FluxRoute-${{ steps.version.outputs.TAG }}-portable.zip'), 'Create')
+          try {
+            foreach ($path in $paths) {
+              $entry = $zip.CreateEntry($path)
+              $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+              $entry.ExternalAttributes = 0
+              $source = [IO.File]::OpenRead((Join-Path $root $path))
+              try {
+                $target = $entry.Open()
+                try { $source.CopyTo($target) } finally { $target.Dispose() }
+              } finally {
+                $source.Dispose()
+              }
+            }
+          } finally {
+            $zip.Dispose()
+          }
       - name: Prepare unsigned release bundle
         shell: pwsh
         run: |
@@ -77,8 +124,11 @@ jobs:
           New-Item -ItemType Directory -Path $bundle -Force | Out-Null
           Copy-Item ".\FluxRoute-${{ steps.version.outputs.TAG }}-portable.zip" $bundle
           Copy-Item ".\installer-output\FluxRoute-v${{ steps.version.outputs.VERSION }}-installer.exe" $bundle
+      - name: Run tests before handing off release bundle
+        run: dotnet test .\FluxRoute.slnx --configuration Release --no-build --no-restore
       - name: Upload unsigned release bundle
-        uses: actions/upload-artifact@v6
+        # actions/upload-artifact v6.0.0
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: FluxRoute-${{ steps.version.outputs.TAG }}-unsigned
           path: .\release-assets\*
@@ -89,17 +139,24 @@ jobs:
     name: Sign and publish immutable release
     needs: build
     runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 30
+    env:
+      EXPECTED_GPG_FINGERPRINT: '40015491B3A63D777855FEC08DA82B54BDED31AE'
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
       - name: Checkout release commit
-        uses: actions/checkout@v5
+        # actions/checkout v5.0.0
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Download unsigned release bundle
-        uses: actions/download-artifact@v7
+        # actions/download-artifact v7.0.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: FluxRoute-${{ needs.build.outputs.tag }}-unsigned
           path: release-assets
@@ -108,8 +165,13 @@ jobs:
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          trap 'rm -rf -- "$GNUPGHOME"' EXIT
           gpg --batch --import GPG-by-klondike0x.asc
-          git fetch --tags --force
+          fingerprint="$(gpg --batch --list-keys --with-colons | awk -F: '$1 == "pub" { primary=1 } $1 == "fpr" && primary { print $10; primary=0 }')"
+          test "$fingerprint" = "$EXPECTED_GPG_FINGERPRINT" || { echo 'Unexpected tag verification key.'; exit 1; }
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
           git tag -v "$RELEASE_TAG"
       - name: Generate SHA-256 manifest
         run: |
@@ -121,42 +183,46 @@ jobs:
         env:
           RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
           RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
-          EXPECTED_GPG_FINGERPRINT: '40015491B3A63D777855FEC08DA82B54BDED31AE'
         run: |
           set -euo pipefail
           test -n "$RELEASE_GPG_PRIVATE_KEY" || { echo 'RELEASE_GPG_PRIVATE_KEY is not configured.'; exit 1; }
-          printf '%s\n' "$RELEASE_GPG_PRIVATE_KEY" | gpg --batch --import
+          umask 077
+          private_key="$RELEASE_GPG_PRIVATE_KEY"
+          passphrase="$RELEASE_GPG_PASSPHRASE"
+          unset RELEASE_GPG_PRIVATE_KEY RELEASE_GPG_PASSPHRASE
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent || true; rm -rf -- "$GNUPGHOME"' EXIT
+          printf '%s\n' "$private_key" > "$GNUPGHOME/release-key.asc"
+          unset private_key
+          gpg --batch --import "$GNUPGHOME/release-key.asc"
           public_fingerprint="$(gpg --show-keys --with-colons GPG-by-klondike0x.asc | awk -F: '$1 == "fpr" { print $10; exit }')"
           secret_fingerprint="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
           test "$public_fingerprint" = "$EXPECTED_GPG_FINGERPRINT"
           test "$secret_fingerprint" = "$EXPECTED_GPG_FINGERPRINT"
-          gpg --batch --yes --pinentry-mode loopback --passphrase "$RELEASE_GPG_PASSPHRASE" --local-user "$EXPECTED_GPG_FINGERPRINT" --armor --detach-sign --output release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
+          gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --local-user "$EXPECTED_GPG_FINGERPRINT" --armor --detach-sign --output release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt <<< "$passphrase"
+          unset passphrase
           gpg --batch --verify release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
           cp GPG-by-klondike0x.asc release-assets/GPG-by-klondike0x.asc
       - name: Attest release artifacts
-        uses: actions/attest-build-provenance@v4
+        # actions/attest-build-provenance v4.0.0
+        uses: actions/attest-build-provenance@e4d4f7c39adfa4c260fb5c147f0622000aa14b99
         with:
           subject-path: |
             release-assets/*.zip
             release-assets/*.exe
+            release-assets/SHA256SUMS.txt
       - name: Prepare release notes
         env:
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
-          {
-            echo "## FluxRoute $RELEASE_TAG"
-            echo
-            echo "Официальный релиз FluxRoute $RELEASE_VERSION. Артефакты собраны из подписанного Git-тега и опубликованы как immutable release."
-            echo
-            echo "Файлы: FluxRoute-$RELEASE_TAG-portable.zip, FluxRoute-v$RELEASE_VERSION-installer.exe, SHA256SUMS.txt, SHA256SUMS.txt.asc, GPG-by-klondike0x.asc"
-            echo
-            echo "Проверка: gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt; sha256sum -c SHA256SUMS.txt; gh release verify $RELEASE_TAG"
-            echo
-            echo "GPG fingerprint: 4001 5491 B3A6 3D77 7855 FEC0 8DA8 2B54 BDED 31AE."
-            echo "GitHub Actions provenance attestation опубликована для Installer и Portable."
-          } > RELEASE_NOTES.md
+          python3 ./.github/scripts/release_notes.py \
+            --version "$RELEASE_VERSION" \
+            --tag "$RELEASE_TAG" \
+            --changelog-dir changelog \
+            --output RELEASE_NOTES.md
       - name: Refuse to modify an existing release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -166,12 +232,23 @@ jobs:
             echo "Release $RELEASE_TAG already exists. Refusing to modify it."
             exit 1
           fi
+      - name: Scan release files with VirusTotal
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum --check SHA256SUMS.txt)
+          python3 ./.github/scripts/virustotal_release.py \
+            "release-assets/FluxRoute-$RELEASE_TAG-installer.exe" \
+            "release-assets/FluxRoute-$RELEASE_TAG-portable.zip" \
+            >> RELEASE_NOTES.md
       - name: Create draft release with all assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
-          gh release create "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --title "FluxRoute $RELEASE_TAG" --notes-file RELEASE_NOTES.md --draft --verify-tag
+          gh release create "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --notes-file RELEASE_NOTES.md --draft --verify-tag
       - name: Publish immutable release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

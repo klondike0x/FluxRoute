@@ -55,7 +55,7 @@
                                     <Setter Property="Text" Value="Остановлен" />
                                     <Style.Triggers>
                                         <DataTrigger Binding="{Binding TgProxyRunning}" Value="True">
-                                            <Setter Property="Text" Value="Работает" />
+                                            <Setter Property="Text" Value="Слушает порт" />
                                         </DataTrigger>
                                     </Style.Triggers>
                                 </Style>
@@ -92,6 +92,7 @@
                             <Run Text="Версия: " />
                             <Run Text="{Binding TgProxyVersion}" Foreground="#C8D4EC" />
                         </TextBlock>
+                        <TextBlock Text="{Binding TgProxyReplyStatus}" Style="{StaticResource SettingsHint}" Foreground="#9AA8C2" />
                     </StackPanel>
                 </Border>
 
@@ -161,6 +162,10 @@
                             <CheckBox Content="Приоритет" IsChecked="{Binding TgProxyCfPriority}"
                                       IsEnabled="{Binding TgProxyCfEnabled}" Margin="0,0,0,5" />
                         </WrapPanel>
+                        <CheckBox Content="Выключить TLS для CF-прокси и Worker (WS, порт 80)"
+                                  IsChecked="{Binding TgProxyCfUsePlainWebSocket}" IsEnabled="{Binding TgProxyCfEnabled}" />
+                        <TextBlock Style="{StaticResource SettingsHint}" Foreground="#E6B975" Margin="0,4,0,10"
+                                   Text="Без TLS заголовки WebSocket видны в сети. После изменения перезапустите прокси." />
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />

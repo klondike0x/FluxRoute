@@ -143,6 +143,27 @@ public sealed class WindowsDohConfigurationServiceTests
         Assert.True((await service.RecoverPendingOperationAsync()).IsSuccess);
         Assert.Null(settings.Object.Load().Doh.OperationJournal);
     }
+
+    [Fact]
+    public async Task RecoverPendingOperationAsync_WithoutRights_ExplainsRightsAndKeepsJournal()
+    {
+        // Issue #90/#105: раньше восстановление без прав падало невнятной ошибкой netsh и валило
+        // весь запуск приложения. Теперь причина названа прямо, журнал остаётся для повтора.
+        var pending = new DohOperationJournal { InterfaceName = "Ethernet", InterfaceId = "old" };
+        var settings = CreateSettingsService(initialJournal: pending);
+        var system = CreateSystemConfiguration();
+        var service = CreateService(CreateSuccessfulRunner(),
+            CreateNetworkService(new DnsAdapterSnapshot("Ethernet", ["1.1.1.1"], false)),
+            system, settings, isAdministrator: false);
+
+        var result = await service.RecoverPendingOperationAsync();
+
+        Assert.False(result.IsSuccess);
+        Assert.Contains("права администратора", result.Message, StringComparison.Ordinal);
+        system.Verify(x => x.RestoreSystemStateAsync(
+            It.IsAny<DohOperationJournal>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.NotNull(settings.Object.Load().Doh.OperationJournal);
+    }
     [Fact]
     public async Task ApplyAsync_UnencryptedMode_DisablesAutomaticUpgradeThroughNetsh()
     {
@@ -479,6 +500,82 @@ public sealed class WindowsDohConfigurationServiceTests
             CancellationToken.None), Times.Once);
     }
 
+    [Fact]
+    public async Task RecoverPendingOperationAsync_WaitsForManualOperation()
+    {
+        // Ревью 1.7.2: восстановление и ручная настройка DoH не должны выполняться одновременно.
+        var order = new List<string>();
+        var recoveryStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRecovery = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var pending = new DohOperationJournal { InterfaceName = "Ethernet", InterfaceId = "old" };
+        var settings = CreateSettingsService(initialJournal: pending);
+        // Базовая конфигурация моков остаётся: переопределяем только то, что нужно для порядка вызовов.
+        var system = CreateSystemConfiguration();
+        system.Setup(x => x.CaptureSystemStateAsync(
+                It.IsAny<string>(), It.IsAny<IReadOnlyList<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new DohSystemStateSnapshot(DohGlobalMode.Automatic, [], []));
+        system.Setup(x => x.ConfigureAsync(
+                It.IsAny<DohProvider>(), It.IsAny<DohEncryptionMode>(), It.IsAny<CancellationToken>()))
+            .Returns<DohProvider, DohEncryptionMode, CancellationToken>((_, _, _) =>
+            {
+                lock (order) order.Add("manual");
+                return Task.FromResult(new DohApplyResult(true, "применено"));
+            });
+        system.Setup(x => x.RestoreSystemStateAsync(
+                It.IsAny<DohOperationJournal>(), It.IsAny<CancellationToken>()))
+            .Returns<DohOperationJournal, CancellationToken>(async (_, _) =>
+            {
+                lock (order) order.Add("recovery");
+                recoveryStarted.TrySetResult(true);
+                await releaseRecovery.Task;
+                return new DohApplyResult(true, "восстановлено");
+            });
+
+        var service = CreateService(CreateSuccessfulRunner(),
+            CreateNetworkService(new DnsAdapterSnapshot("Ethernet", ["1.1.1.1"], false)), system, settings);
+
+        var recovery = service.RecoverPendingOperationAsync();
+        await recoveryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Ручное применение стартует, пока восстановление держит гейт: оно обязано ждать.
+        var manual = service.ApplyAsync("Ethernet", CreateProvider());
+        await Task.Delay(150);
+
+        lock (order)
+        {
+            Assert.DoesNotContain("manual", order);
+        }
+
+        releaseRecovery.TrySetResult(true);
+        await recovery;
+        await manual;
+
+        lock (order)
+        {
+            Assert.Equal("recovery", order[0]);
+            Assert.Contains("manual", order);
+        }
+    }
+
+    [Fact]
+    public async Task RecoverPendingOperationAsync_WhenRestoreCancelled_KeepsJournal()
+    {
+        // Ревью 1.7.2: отмена восстановления не должна терять журнал незавершённой операции.
+        var pending = new DohOperationJournal { InterfaceName = "Ethernet", InterfaceId = "old" };
+        var settings = CreateSettingsService(initialJournal: pending);
+        var system = new Mock<IDohSystemConfigurationService>();
+        system.Setup(x => x.RestoreSystemStateAsync(
+                It.IsAny<DohOperationJournal>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new OperationCanceledException());
+        var service = CreateService(CreateSuccessfulRunner(),
+            CreateNetworkService(new DnsAdapterSnapshot("Ethernet", ["1.1.1.1"], false)), system, settings);
+
+        var result = await service.RecoverPendingOperationAsync();
+
+        Assert.False(result.IsSuccess);
+        Assert.NotNull(settings.Object.Load().Doh.OperationJournal);
+    }
     private static Mock<IProcessRunner> CreateSuccessfulRunner()
     {
         var runner = new Mock<IProcessRunner>();
@@ -549,7 +646,8 @@ public sealed class WindowsDohConfigurationServiceTests
         Mock<IProcessRunner> runner,
         Mock<IDnsAdapterService> network,
         Mock<IDohSystemConfigurationService>? systemConfiguration = null,
-        Mock<ISettingsService>? settings = null)
+        Mock<ISettingsService>? settings = null,
+        bool isAdministrator = true)
     {
         systemConfiguration ??= CreateSystemConfiguration();
         settings ??= CreateSettingsService();
@@ -560,7 +658,7 @@ public sealed class WindowsDohConfigurationServiceTests
             settings.Object,
             new Mock<ILogger<WindowsDohConfigurationService>>().Object,
             isWindows: () => true,
-            isAdministrator: () => true);
+            isAdministrator: () => isAdministrator);
     }
 
     private static Mock<ISettingsService> CreateSettingsService(

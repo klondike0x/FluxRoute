@@ -11,6 +11,7 @@ public static class HttpClientNames
 {
     public const string Connectivity = "connectivity";
     public const string Doh = "doh";
+    public const string Mods = "mods";
 }
 
 public interface IConnectivityChecker

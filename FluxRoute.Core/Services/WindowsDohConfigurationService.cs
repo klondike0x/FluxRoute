@@ -38,6 +38,12 @@ public sealed class WindowsDohConfigurationService : IWindowsDohConfigurationSer
     private readonly Dictionary<string, DnsAdapterSnapshot> _snapshots =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Взаимное исключение операций DNS: восстановление незавершённой операции и ручное
+    /// применение/отключение DoH не должны выполняться одновременно (ревью 1.7.2, issue #90).
+    /// </summary>
+    private readonly SemaphoreSlim _operationGate = new(1, 1);
+
     public WindowsDohConfigurationService(
         IProcessRunner processRunner,
         IDnsAdapterService dnsAdapterService,
@@ -62,6 +68,24 @@ public sealed class WindowsDohConfigurationService : IWindowsDohConfigurationSer
         DohEncryptionMode mode = DohEncryptionMode.EncryptedOnly,
         CancellationToken ct = default)
     {
+        // Гейт сериализует ручные операции с фоновым восстановлением (ревью 1.7.2).
+        await _operationGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await ApplyCoreAsync(interfaceName, provider, mode, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
+    }
+
+    private async Task<DohApplyResult> ApplyCoreAsync(
+        string interfaceName,
+        DohProvider provider,
+        DohEncryptionMode mode,
+        CancellationToken ct)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(interfaceName);
         ArgumentNullException.ThrowIfNull(provider);
         var validation = ValidateEnvironment();
@@ -72,7 +96,7 @@ public sealed class WindowsDohConfigurationService : IWindowsDohConfigurationSer
         if (capability.ExitCode != 0)
             return new(false, "Системный DNS-over-HTTPS не поддерживается этой версией Windows.");
 
-        var recovery = await RecoverPendingOperationAsync(ct).ConfigureAwait(false);
+        var recovery = await RecoverPendingOperationAsyncCoreAsync(ct).ConfigureAwait(false);
         if (!recovery.IsSuccess) return recovery;
         var persisted = _settingsService.Load();
 
@@ -168,10 +192,23 @@ public sealed class WindowsDohConfigurationService : IWindowsDohConfigurationSer
 
     public async Task<DohApplyResult> DisableAsync(string interfaceName, CancellationToken ct = default)
     {
+        await _operationGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await DisableCoreAsync(interfaceName, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
+    }
+
+    private async Task<DohApplyResult> DisableCoreAsync(string interfaceName, CancellationToken ct)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(interfaceName);
         var validation = ValidateEnvironment();
         if (validation is not null) return validation;
-        var recovery = await RecoverPendingOperationAsync(ct).ConfigureAwait(false);
+        var recovery = await RecoverPendingOperationAsyncCoreAsync(ct).ConfigureAwait(false);
         if (!recovery.IsSuccess) return recovery;
 
         var adapter = await _dnsAdapterService.CaptureAsync(interfaceName, ct).ConfigureAwait(false);
@@ -250,6 +287,23 @@ public sealed class WindowsDohConfigurationService : IWindowsDohConfigurationSer
         bool wasDhcp,
         CancellationToken ct = default)
     {
+        await _operationGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await RestoreCoreAsync(interfaceName, dnsAddresses, wasDhcp, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
+    }
+
+    private async Task<DohApplyResult> RestoreCoreAsync(
+        string interfaceName,
+        IReadOnlyList<string> dnsAddresses,
+        bool wasDhcp,
+        CancellationToken ct)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(interfaceName);
         ArgumentNullException.ThrowIfNull(dnsAddresses);
 
@@ -272,12 +326,50 @@ public sealed class WindowsDohConfigurationService : IWindowsDohConfigurationSer
 
     public async Task<DohApplyResult> RecoverPendingOperationAsync(CancellationToken ct = default)
     {
+        // ═══ v1.7.2 (ревью #90): восстановление сериализовано с ручными операциями DoH,
+        // чтобы откат не накладывался на применение настроек пользователем.
+        await _operationGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await RecoverPendingOperationAsyncCoreAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Ядро восстановления без захвата гейта: вызывается и ручными операциями, которые гейт уже держат.
+    /// </summary>
+    private async Task<DohApplyResult> RecoverPendingOperationAsyncCoreAsync(CancellationToken ct)
+    {
         var settings = _settingsService.Load();
         if (settings.Doh.OperationJournal is not { } pending)
             return new(true, "Незавершённых операций DoH нет.");
 
-        var recovery = await _dohSystemConfiguration
-            .RestoreSystemStateAsync(pending, CancellationToken.None).ConfigureAwait(false);
+        // ═══ v1.7.2 (issue #90, #105): без прав восстановление всё равно не пройдёт, но раньше
+        // пользователь получал невнятную ошибку netsh/powershell и «критическую ошибку запуска».
+        // Проверяем окружение заранее и говорим прямо, что запускать нужно от администратора.
+        var validation = ValidateEnvironment();
+        if (validation is not null)
+            return new(false, $"{validation.Message} Незавершённая операция DoH остаётся в очереди.");
+
+        DohApplyResult recovery;
+        try
+        {
+            // ct передаётся дальше: после таймаута восстановление обязано остановиться, а не
+            // продолжить менять DNS в фоне (ревью 1.7.2, issue #90).
+            recovery = await _dohSystemConfiguration
+                .RestoreSystemStateAsync(pending, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Журнал сохраняем: незавершённая операция повторится при следующем применении DoH.
+            _logger.LogWarning("Восстановление незавершённой операции DoH отменено.");
+            return new(false, "Восстановление незавершённой операции DoH отменено; попытка повторится позже.");
+        }
+
         if (!recovery.IsSuccess)
             return new(false, "Не удалось восстановить незавершённую операцию DoH: " + recovery.Message);
 

@@ -81,9 +81,12 @@ public sealed class AppSettings
     // ═══ v1.7.0: UI-Redesign — онбординг ═══
     public bool FirstRunComplete { get; set; } = false;
 
-    // ═══ v1.7.0: UI-Redesign — запоминание выбора прав админа ═══
-    public bool RememberAdminChoice { get; set; } = false;
-    public bool AdminChoiceContinueWithout { get; set; } = true;
+    // ═══ Ревью 3: режим доверия к обновлениям движка ═══
+    /// <summary>
+    /// Разрешать установку версий движка вне доверенного списка (хеш первой загрузки становится
+    /// эталоном — TOFU). По умолчанию false: неизвестная версия отклоняется.
+    /// </summary>
+    public bool EngineUpdatesAllowUnlistedVersions { get; set; } = false;
 
     // Системные
     public bool AutoStartEnabled { get; set; } = false;
@@ -161,11 +164,12 @@ public sealed class TgProxySettings
     public bool AutoStartOnAppLaunch { get; set; } = true;
 
     // DC → IP
-    public string DcIps { get; set; } = "2:149.154.167.220\n4:149.154.167.220";
+    public string DcIps { get; set; } = "4:149.154.167.220";
 
     // Cloudflare Proxy
     public bool CfProxyEnabled { get; set; } = true;
     public bool CfProxyPriority { get; set; } = false;
+    public bool CfUsePlainWebSocket { get; set; } = true;
     public bool CfDomainEnabled { get; set; } = false;
     public string CfDomain { get; set; } = "";
     public string CfWorkerDomains { get; set; } = "";

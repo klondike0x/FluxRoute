@@ -170,25 +170,8 @@ public sealed partial class ServiceViewModel : ObservableObject
         // Zapret service
         try
         {
-            using var sc = new Process
-            {
-                StartInfo = new ProcessStartInfo("sc", "query zapret")
-                {
-                    CreateNoWindow = true, UseShellExecute = false,
-                    RedirectStandardOutput = true
-                }
-            };
-            sc.Start();
-            var output = sc.StandardOutput.ReadToEnd();
-            sc.WaitForExit(3000);
-            if (output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
-                ZapretServiceStatus = "✅ Запущена";
-            else if (output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase))
-                ZapretServiceStatus = "⏹ Остановлена";
-            else if (output.Contains("STOP_PENDING", StringComparison.OrdinalIgnoreCase))
-                ZapretServiceStatus = "⚠️ Останавливается...";
-            else
-                ZapretServiceStatus = "❌ Не установлена";
+            // ═══ Ревью 6: опрос службы идёт асинхронно (без блокирующего WaitForExit на UI-потоке). ═══
+            RefreshZapretServiceStatus();
         }
         catch
         {
@@ -289,7 +272,7 @@ public sealed partial class ServiceViewModel : ObservableObject
             var listsDir = Path.GetDirectoryName(IpSetFilePath)!;
             Directory.CreateDirectory(listsDir);
             await File.WriteAllTextAsync(IpSetFilePath, content);
-            Application.Current.Dispatcher.Invoke(() =>
+            _ = Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 AddLog($"✅ IPSet обновлён ({content.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length} записей)");
                 Refresh();
@@ -297,14 +280,14 @@ public sealed partial class ServiceViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            Application.Current.Dispatcher.Invoke(() =>
+            _ = Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 AddLog($"❌ Ошибка скачивания IPSet: {ex.Message}");
             });
         }
         finally
         {
-            Application.Current.Dispatcher.Invoke(() => IsServiceBusy = false);
+            _ = Application.Current.Dispatcher.InvokeAsync(() => IsServiceBusy = false);
         }
     }
 
@@ -328,7 +311,7 @@ public sealed partial class ServiceViewModel : ObservableObject
             var hostsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "drivers", "etc", "hosts");
             if (!File.Exists(hostsPath))
             {
-                Application.Current.Dispatcher.Invoke(() => AddLog("❌ Файл hosts не найден"));
+                _ = Application.Current.Dispatcher.InvokeAsync(() => AddLog("❌ Файл hosts не найден"));
                 return;
             }
             var currentHosts = await File.ReadAllTextAsync(hostsPath);
@@ -336,7 +319,7 @@ public sealed partial class ServiceViewModel : ObservableObject
             var lastLine = newLines.LastOrDefault()?.Trim() ?? "";
             if (currentHosts.Contains(firstLine) && currentHosts.Contains(lastLine))
             {
-                Application.Current.Dispatcher.Invoke(() => AddLog("✅ Hosts файл актуален"));
+                _ = Application.Current.Dispatcher.InvokeAsync(() => AddLog("✅ Hosts файл актуален"));
                 return;
             }
             var tempPath = Path.GetTempFileName();
@@ -349,7 +332,7 @@ public sealed partial class ServiceViewModel : ObservableObject
                 Verb = "runas",
                 CreateNoWindow = true
             });
-            Application.Current.Dispatcher.Invoke(() =>
+            _ = Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 AddLog($"✅ Hosts обновлён ({newLines.Length} записей добавлено)");
                 Refresh();
@@ -357,14 +340,14 @@ public sealed partial class ServiceViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            Application.Current.Dispatcher.Invoke(() =>
+            _ = Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 AddLog($"❌ Ошибка обновления hosts: {ex.Message}");
             });
         }
         finally
         {
-            Application.Current.Dispatcher.Invoke(() => IsServiceBusy = false);
+            _ = Application.Current.Dispatcher.InvokeAsync(() => IsServiceBusy = false);
         }
     }
 
@@ -408,13 +391,25 @@ public sealed partial class ServiceViewModel : ObservableObject
     {
         if (!CustomDialog.Show(
             "⚠️ Подтверждение остановки",
-            "Вы действительно хотите принудительно остановить службу zapret?\nВсе активные соединения через zapret будут прерваны.",
+            "Принудительно остановить защиту?\n\n"
+            + "• Завершатся только процессы движка FluxRoute из каталога установки;\n"
+            + "• служба zapret будет остановлена, если она установлена;\n"
+            + "• общий драйвер WinDivert будет выгружен — если его используют другие программы "
+            + "обхода DPI (например, отдельная установка zapret), они перестанут работать до повторного запуска.\n\n"
+            + "Все активные соединения через защиту будут прерваны.",
             "Остановить", "Отмена", isDanger: true)) return;
 
-        AddLog("⏹ Принудительная остановка службы zapret...");
+        AddLog("⏹ Принудительная остановка защиты...");
         try
         {
-            var commands = "net stop zapret >nul 2>&1 & taskkill /IM winws.exe /F >nul 2>&1 & net stop WinDivert >nul 2>&1 & echo Done & timeout /t 2";
+            // ═══ Ревью 4–5: глобальный taskkill /IM winws.exe заменён завершением только своих
+            // процессов движка. Остановка службы zapret и общего драйвера WinDivert остаётся, но это
+            // явное действие пользователя, и диалог предупреждает о последствиях для других программ. ═══
+            var ownedKill = OwnedProcessPolicy.BuildOwnedKillPowerShellCommand(
+                EngineDir);
+            var commands = "net stop zapret >nul 2>&1 & "
+                + $"powershell -NoProfile -ExecutionPolicy Bypass -Command \"{ownedKill}\" & "
+                + "net stop WinDivert >nul 2>&1 & echo Done & timeout /t 2";
             Process.Start(new ProcessStartInfo
             {
                 FileName = "cmd.exe",
@@ -423,14 +418,63 @@ public sealed partial class ServiceViewModel : ObservableObject
                 Verb = "runas",
                 CreateNoWindow = false
             });
-            AddLog("✅ Команды остановки отправлены");
+            AddLog("✅ Команды остановки отправлены (свои процессы движка; служба zapret и общий драйвер WinDivert — по подтверждению пользователя)");
             _ = Task.Delay(3000).ContinueWith(_ =>
-                Application.Current.Dispatcher.Invoke(Refresh));
+                Application.Current.Dispatcher.InvokeAsync(Refresh));
         }
         catch (Exception ex)
         {
             AddLog($"❌ Ошибка: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Асинхронный опрос службы zapret: ограниченное ожидание завершения sc.exe и чтение уже
+    /// закрытого потока — UI-поток не блокируется (AGENTS 02-ASYNC, ревью 6).
+    /// </summary>
+    private void RefreshZapretServiceStatus() => _ = RefreshZapretServiceStatusAsync();
+
+    private async Task RefreshZapretServiceStatusAsync()
+    {
+        string output = string.Empty;
+
+        try
+        {
+            using var sc = new Process
+            {
+                StartInfo = new ProcessStartInfo("sc", "query zapret")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true
+                }
+            };
+            sc.Start();
+
+            try
+            {
+                await sc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(true);
+            }
+            catch (TimeoutException)
+            {
+                try { sc.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            }
+
+            output = sc.StandardOutput.ReadToEnd();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AddLog($"⚠ Не удалось получить состояние службы zapret: {ex.Message}");
+        }
+
+        if (output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
+            ZapretServiceStatus = "✅ Запущена";
+        else if (output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase))
+            ZapretServiceStatus = "⏹ Остановлена";
+        else if (output.Contains("STOP_PENDING", StringComparison.OrdinalIgnoreCase))
+            ZapretServiceStatus = "⚠️ Останавливается...";
+        else
+            ZapretServiceStatus = "❌ Не установлена";
     }
 
     [RelayCommand]
