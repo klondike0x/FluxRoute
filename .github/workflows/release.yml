@@ -140,7 +140,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     environment: release
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       EXPECTED_GPG_FINGERPRINT: '40015491B3A63D777855FEC08DA82B54BDED31AE'
     permissions:
@@ -232,6 +232,17 @@ jobs:
             echo "Release $RELEASE_TAG already exists. Refusing to modify it."
             exit 1
           fi
+      - name: Scan release files with VirusTotal
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum --check SHA256SUMS.txt)
+          python3 ./.github/scripts/virustotal_release.py \
+            "release-assets/FluxRoute-$RELEASE_TAG-installer.exe" \
+            "release-assets/FluxRoute-$RELEASE_TAG-portable.zip" \
+            >> RELEASE_NOTES.md
       - name: Create draft release with all assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -412,6 +412,7 @@ taskkill /PID <number> /F
 - ✅ **GPG signatures** — the SHA-256 manifest is signed with a dedicated release key
 - ✅ **Immutable releases** — the workflow refuses to replace an already published release
 - ✅ **Build provenance** — artifacts are linked to a specific workflow and commit
+- ✅ **VirusTotal** — the installer and portable ZIP are scanned before each stable release. The release notes list each file's SHA-256 and link to its report.
 - ✅ **Open source** — anyone can audit what the app does
 - ✅ **No telemetry** — FluxRoute does not collect user data
 - ✅ **Portable** — no installation required, runs from a folder
